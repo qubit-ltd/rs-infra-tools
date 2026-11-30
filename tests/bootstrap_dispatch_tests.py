@@ -624,6 +624,7 @@ class BootstrapDispatchTests(unittest.TestCase):
         bin_dir.mkdir()
         (bin_dir / "git").write_text(
             "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$*" >> "$GIT_LOG"\n'
             'case "$1" in\n'
             f'  ls-remote) printf "%s\\trefs/heads/main\\n" "{revision}" ;;\n'
             '  init)\n'
@@ -635,7 +636,9 @@ class BootstrapDispatchTests(unittest.TestCase):
             '  -C)\n'
             '    case "$3" in\n'
             '      cat-file) exit 1 ;;\n'
-            '      rev-parse) printf "%s\\n" "$FAKE_REVISION" ;;\n'
+            '      rev-parse) if [[ "${4:-}" == --show-toplevel ]]; then printf "%s\\n" "$2"; else printf "%s\\n" "$FAKE_REVISION"; fi ;;\n'
+            '      remote) printf "%s\\n" "${FAKE_MANAGER_SOURCE:-https://github.com/qubit-ltd/rs-infra-tools.git}" ;;\n'
+            '      status) if [[ "${FIXTURE_MANAGER_DIRTY:-}" == yes ]]; then printf " M dirty-file\\n"; fi ;;\n'
             '      *) exit 0 ;;\n'
             '    esac ;;\n'
             '  *) exit 0 ;;\n'
@@ -672,6 +675,8 @@ class BootstrapDispatchTests(unittest.TestCase):
             "RS_INFRA_NETWORK_MAX_ATTEMPTS": "1",
             "RS_INFRA_BOOTSTRAP_LOCK_TIMEOUT_SECONDS": "1",
             "FAKE_REVISION": revision,
+            "FAKE_MANAGER_SOURCE": "https://github.com/qubit-ltd/rs-infra-tools.git",
+            "GIT_LOG": str(root / "cache" / "git.log"),
             "CARGO_LOG": str(root / "cache" / "cargo.log"),
             "DOWNSTREAM_ENV_LOG": str(root / "cache" / "downstream-env.log"),
             "MANAGER_STUB": str(manager_stub),
@@ -705,7 +710,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                     self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
                     cargo_lines = (root / "cache" / "cargo.log").read_text().splitlines()
                     self.assertEqual(len(cargo_lines), 2)
-                    manager_target = f"{root}/cache/rs-infra/build/manager/{revision}/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"
+                    manager_target = original_target or f"{root}/cache/rs-infra/build/manager/{revision}/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"
                     self.assertTrue(cargo_lines[-1].startswith("build "))
                     self.assertEqual(cargo_lines[-1].split("|", 1)[1].split("|", 1)[0], manager_target)
                     expected = "<unset>" if original_target is None else original_target
@@ -714,6 +719,72 @@ class BootstrapDispatchTests(unittest.TestCase):
                     self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
                     self.assertEqual(len((root / "cache" / "cargo.log").read_text().splitlines()), 2)
                     self.assertEqual((root / "cache" / "downstream-env.log").read_text().splitlines(), [expected, expected])
+
+    def test_bootstrap_uses_clean_locked_manager_checkout_without_git_fetch(self) -> None:
+        bootstrap = REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh"
+        with tempfile.TemporaryDirectory(prefix="bootstrap-local-manager-") as temp:
+            root = Path(temp)
+            env, revision, _ = self.make_bootstrap_fixture(root, bootstrap)
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            manager = root / "manager"
+            (manager / ".git").mkdir(parents=True)
+            (manager / ".infra/bin").mkdir(parents=True)
+            (manager / ".infra/lib").mkdir(parents=True)
+            (manager / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+            helper = manager / ".infra/lib/infra-tool.sh"
+            helper.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$DOWNSTREAM_ENV_LOG\"\n")
+            helper.chmod(0o755)
+            config = project / ".infra/ci/local-path-dependencies.tsv"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(
+                f"../manager\thttps://github.com/qubit-ltd/rs-infra-tools.git\t{revision}\n",
+                encoding="utf-8",
+            )
+            target = root / "assigned-target"
+            env["CARGO_TARGET_DIR"] = str(target)
+
+            result = self.run_bootstrap(bootstrap, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            git_log = (root / "cache" / "git.log").read_text(encoding="utf-8")
+            self.assertIn("remote get-url origin", git_log)
+            self.assertIn("status --porcelain --untracked-files=all", git_log)
+            self.assertNotIn("ls-remote", git_log)
+            self.assertNotIn(" fetch ", git_log)
+            self.assertNotIn(" checkout ", git_log)
+            cargo_lines = (root / "cache" / "cargo.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(cargo_lines), 2)
+            self.assertTrue(all(line.split("|")[1] == str(target) for line in cargo_lines))
+            self.assertEqual(
+                (root / "cache" / "downstream-env.log").read_text(encoding="utf-8").splitlines(),
+                [""],
+            )
+
+    def test_bootstrap_rejects_dirty_or_mismatched_local_manager_checkout(self) -> None:
+        bootstrap = REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh"
+        for override, expected_error in (
+            ({"FIXTURE_MANAGER_DIRTY": "yes"}, "checkout is dirty"),
+            ({"FAKE_REVISION": "f" * 40}, "SHA mismatch"),
+            ({"FAKE_MANAGER_SOURCE": "https://example.invalid/wrong-origin.git"}, "origin mismatch"),
+        ):
+            with self.subTest(expected_error=expected_error), tempfile.TemporaryDirectory(prefix="bootstrap-invalid-local-manager-") as temp:
+                root = Path(temp)
+                env, revision, _ = self.make_bootstrap_fixture(root, bootstrap)
+                project = Path(env["RS_INFRA_PROJECT_ROOT"])
+                manager = root / "manager"
+                (manager / ".git").mkdir(parents=True)
+                (manager / ".infra/bin").mkdir(parents=True)
+                (manager / ".infra/lib").mkdir(parents=True)
+                (manager / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+                config = project / ".infra/ci/local-path-dependencies.tsv"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(
+                    f"../manager\thttps://github.com/qubit-ltd/rs-infra-tools.git\t{revision}\n",
+                    encoding="utf-8",
+                )
+                result = self.run_bootstrap(bootstrap, env | override)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected_error, result.stderr)
+                self.assertFalse((root / "cache" / "cargo.log").exists())
 
     def test_bootstrap_fixture_ignores_outer_cache_and_shared_manager(self) -> None:
         for bootstrap in (REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh", REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh"):

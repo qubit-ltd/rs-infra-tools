@@ -103,7 +103,8 @@ if [[ "$mode" != dry-run && "$mode" != status ]]; then
         echo "error: Rust and Cargo are required to prepare infrastructure tools" >&2
         exit 2
     }
-    CARGO_TARGET_DIR="$work/build/manager" cargo run --locked \
+    manager_target_dir=${CARGO_TARGET_DIR:-"$work/build/manager"}
+    env CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
         --manifest-path "$work/source/Cargo.toml" \
         --package qubit-infra-tools --bin rs-infra-tools -- \
         prewarm --project "$project_root" --install-style-analyzer

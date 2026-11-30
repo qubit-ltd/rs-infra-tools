@@ -82,8 +82,14 @@ case " $* " in
     if [ "$show_toplevel" != yes ] && [ "${FIXTURE_FAIL_HEAD:-}" = yes ]; then echo rev-parse-failed >&2; exit 1; fi
     if [ "$show_toplevel" = yes ]; then
       if [ "${FIXTURE_BAD_ROOT:-}" = yes ]; then printf '/wrong/root\n'; else printf '%s\n' "$source_dir"; fi
+    elif [ "$source_dir" = "${FIXTURE_LOCAL_SOURCE_DIR:-}" ] && [ "${FIXTURE_BAD_LOCAL_HEAD:-}" = yes ]; then printf 'ffffffffffffffffffffffffffffffffffffffff\n'
+    elif [ "$source_dir" = "${FIXTURE_LOCAL_SOURCE_DIR:-}" ]; then printf '%s\n' "$FIXTURE_LOCAL_REVISION"
     elif [ "${FIXTURE_BAD_HEAD:-}" = yes ]; then printf 'ffffffffffffffffffffffffffffffffffffffff\n'
     else printf '%s\n' "$FIXTURE_REVISION"; fi
+    exit 0 ;;
+  *" remote get-url origin"*) printf '%s\n' "$FIXTURE_LOCAL_SOURCE"; exit 0 ;;
+  *" status --porcelain --untracked-files=all"*)
+    if [ "${FIXTURE_LOCAL_DIRTY:-}" = yes ]; then printf ' M dirty-file\n'; fi
     exit 0 ;;
 esac
 exit 0
@@ -92,10 +98,10 @@ exit 0
         write_executable(
             &fake_bin.join("cargo"),
             r###"#!/bin/sh
-printf '%s\n' "$*" >> "$FIXTURE_CARGO_LOG"
+printf '%s|target=%s\n' "$*" "${CARGO_TARGET_DIR-<unset>}" >> "$FIXTURE_CARGO_LOG"
 case " $* " in *" fetch "*) if [ "${FIXTURE_CARGO_FAIL_FETCH:-}" = yes ]; then echo cargo-fetch-failed >&2; exit 1; fi; exit 0 ;; esac
 case " $* " in *" build "*) if [ "${FIXTURE_CARGO_FAIL_BUILD:-}" = yes ]; then echo cargo-build-failed >&2; exit 1; fi ;; esac
-target_dir=
+target_dir=${CARGO_TARGET_DIR:-}
 binary=
 previous=
 for argument in "$@"; do
@@ -112,7 +118,7 @@ printf '%s\n' "$PATH" > "$FIXTURE_TOOL_PATH"
 exit "${FIXTURE_TOOL_EXIT:-0}"
 TOOL
 chmod +x "$target_dir/release/$binary"
-bin_dir=$(dirname "$target_dir")/bin
+bin_dir=${FIXTURE_PUBLISH_DIR:-$(dirname "$target_dir")/bin}
 case "${FIXTURE_PUBLISH_FAILURE:-}" in
   copy) mkdir -p "$bin_dir/.$binary.tmp-$PPID" ;;
   rename) mkdir -p "$bin_dir/$binary" ;;
@@ -142,6 +148,9 @@ esac
             .env("FIXTURE_CARGO_LOG", self.root.path().join("cargo.log"))
             .env("FIXTURE_TOOL_LOG", self.root.path().join("tool.log"))
             .env("FIXTURE_TOOL_PATH", self.root.path().join("tool-path.log"))
+            .env("FIXTURE_LOCAL_REVISION", "abcdefabcdefabcdefabcdefabcdefabcdefabcd")
+            .env("FIXTURE_LOCAL_SOURCE", "https://github.com/qubit-ltd/rs-infra-ci.git")
+            .env("CARGO_TARGET_DIR", self.root.path().join("child-target"))
             .env("RS_INFRA_CACHE_DIR", self.root.path().join("cache"));
         command
     }
@@ -155,6 +164,20 @@ esac
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
+}
+
+fn add_local_ci_source(fixture: &Fixture) -> std::path::PathBuf {
+    let project = fixture.root.path().join("project");
+    let candidate = fixture.root.path().join("local-candidate");
+    fs::create_dir_all(candidate.join(".git")).unwrap();
+    fs::write(candidate.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    fs::create_dir_all(project.join(".infra/ci")).unwrap();
+    fs::write(
+        project.join(".infra/ci/local-path-dependencies.tsv"),
+        "../local-candidate\thttps://github.com/qubit-ltd/rs-infra-ci.git\tabcdefabcdefabcdefabcdefabcdefabcdefabcd\n",
+    )
+    .unwrap();
+    candidate
 }
 
 fn write_executable(path: &Path, content: &str) {
@@ -298,6 +321,94 @@ fn test_latest_ci_uses_a_snapshot_with_every_supported_tool() {
         .expect("PATH must start with the invocation bin directory");
     for tool in TOOLS {
         assert!(bin_dir.join(tool).is_file(), "missing {tool} in {}", bin_dir.display());
+    }
+}
+
+#[test]
+fn test_latest_uses_clean_sha_locked_local_ci_source_and_honors_cargo_target() {
+    let fixture = Fixture::new();
+    let candidate = add_local_ci_source(&fixture);
+    let assigned_target = fixture.root.path().join("assigned-cargo-target");
+    let project = fixture.root.path().join("project");
+    let output = fixture
+        .command(&[
+            "latest",
+            "--project",
+            project.to_str().unwrap(),
+            "--tool",
+            "rs-infra-ci",
+            "--",
+            "--version",
+        ])
+        .env("RS_INFRA_SHARED_ROOT", fixture.manager())
+        .env("FIXTURE_LOCAL_SOURCE_DIR", &candidate)
+        .env("CARGO_TARGET_DIR", &assigned_target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("rs-infra: rs-infra-ci@abcdefabcdefabcdefabcdefabcdefabcdefabcd")
+    );
+    let git_log = fs::read_to_string(fixture.root.path().join("git.log")).unwrap();
+    assert!(!git_log.contains("ls-remote https://github.com/qubit-ltd/rs-infra-ci.git"));
+    assert!(!git_log.contains(&format!("-C {} fetch", candidate.display())));
+    assert!(!git_log.contains(&format!("-C {} checkout", candidate.display())));
+    let cargo_log = fs::read_to_string(fixture.root.path().join("cargo.log")).unwrap();
+    for line in cargo_log.lines() {
+        assert!(
+            line.contains(&assigned_target.display().to_string()),
+            "{line}"
+        );
+    }
+    let local_cache = fixture
+        .root
+        .path()
+        .join("cache/rs-infra/tools/rs-infra-ci/abcdefabcdefabcdefabcdefabcdefabcdefabcd")
+        .join(host_target())
+        .join(rustc_release())
+        .join("bin/rs-infra-ci");
+    assert!(local_cache.is_file(), "{}", local_cache.display());
+}
+
+#[test]
+fn test_latest_rejects_dirty_or_wrong_sha_local_tool_sources_before_building() {
+    for (override_name, override_value, expected_error) in [
+        ("FIXTURE_LOCAL_DIRTY", "yes", "is dirty"),
+        (
+            "FIXTURE_LOCAL_SOURCE",
+            "https://example.invalid/wrong-origin.git",
+            "has origin https://example.invalid/wrong-origin.git",
+        ),
+        (
+            "FIXTURE_BAD_LOCAL_HEAD",
+            "yes",
+            "expected abcdefabcdefabcdefabcdefabcdefabcdefabcd",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let candidate = add_local_ci_source(&fixture);
+        let project = fixture.root.path().join("project");
+        let output = fixture
+            .command(&[
+                "latest",
+                "--project",
+                project.to_str().unwrap(),
+                "--tool",
+                "rs-infra-ci",
+            ])
+            .env("RS_INFRA_SHARED_ROOT", fixture.manager())
+            .env("FIXTURE_LOCAL_SOURCE_DIR", &candidate)
+            .env(override_name, override_value)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected_error));
+        assert!(!fixture.root.path().join("cargo.log").exists());
     }
 }
 
@@ -535,10 +646,19 @@ fn test_prewarm_reports_checkout_and_build_failures_without_network_access() {
     ];
     for (variable, value, expected) in cases {
         let fixture = Fixture::new();
+        let publish_dir = fixture
+            .root
+            .path()
+            .join("cache/rs-infra/tools/rs-infra-ci")
+            .join(&fixture.revision)
+            .join(host_target())
+            .join(rustc_release())
+            .join("bin");
         let output = fixture
             .command(&["prewarm"])
             .env("RS_INFRA_SHARED_ROOT", fixture.manager())
             .env(variable, value)
+            .env("FIXTURE_PUBLISH_DIR", publish_dir)
             .env("RS_INFRA_NETWORK_MAX_ATTEMPTS", "1")
             .env("RS_INFRA_NETWORK_RETRY_DELAY_SECONDS", "0")
             .output()
