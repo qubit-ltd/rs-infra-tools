@@ -179,6 +179,15 @@ fn download(url: &str, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn test_release_maps_supported_and_unsupported_targets() {
+        assert_eq!(
+            super::release("linux", "x86_64").map(|(target, _)| target),
+            Some("x86_64-unknown-linux-musl")
+        );
+        assert_eq!(super::release("unsupported", "arch"), None);
+    }
+
+    #[test]
     fn test_verified_sccache_archive_is_installed_and_reused() {
         use std::fs;
         use std::process::Command;

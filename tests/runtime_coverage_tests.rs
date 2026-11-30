@@ -578,6 +578,93 @@ fn test_latest_rejects_unknown_tools_before_cache_or_git_work() {
 }
 
 #[test]
+fn test_latest_ci_prepares_sccache_with_fake_curl_failure_without_network() {
+    let fixture = Fixture::new();
+    let fake_bin = fixture.root.path().join("fake-bin");
+    write_executable(&fake_bin.join("sccache"), "#!/bin/sh\nexit 1\n");
+    write_executable(
+        &fake_bin.join("curl"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$FIXTURE_CURL_LOG\"\nexit 22\n",
+    );
+    let project = fixture.root.path().join("project");
+    let output = fixture
+        .command(&[
+            "latest",
+            "--project",
+            project.to_str().unwrap(),
+            "--tool",
+            "rs-infra-ci",
+            "--",
+            "check",
+        ])
+        .env("RS_INFRA_SHARED_ROOT", fixture.manager())
+        .env("RS_INFRA_SCCACHE", "1")
+        .env("GITHUB_ACTIONS", "false")
+        .env("FIXTURE_CURL_LOG", fixture.root.path().join("curl.log"))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let curl_log = fs::read_to_string(fixture.root.path().join("curl.log")).unwrap();
+    assert!(curl_log.contains("https://github.com/mozilla/sccache/releases/download/v0.20.1/"));
+    assert!(curl_log.contains("--proto =https"));
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("tool.log")).unwrap(),
+        "check\n"
+    );
+}
+
+#[test]
+fn test_latest_ci_skips_sccache_when_disabled_in_actions_or_wrapped() {
+    for (sccache, actions, wrapper) in [
+        ("0", "false", None),
+        ("1", "true", None),
+        ("1", "false", Some("fixture-wrapper")),
+    ] {
+        let fixture = Fixture::new();
+        let fake_bin = fixture.root.path().join("fake-bin");
+        write_executable(
+            &fake_bin.join("curl"),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$FIXTURE_CURL_LOG\"\nexit 22\n",
+        );
+        let project = fixture.root.path().join("project");
+        let mut command = fixture.command(&[
+            "latest",
+            "--project",
+            project.to_str().unwrap(),
+            "--tool",
+            "rs-infra-ci",
+            "--",
+            "check",
+        ]);
+        command
+            .env("RS_INFRA_SHARED_ROOT", fixture.manager())
+            .env("RS_INFRA_SCCACHE", sccache)
+            .env("GITHUB_ACTIONS", actions)
+            .env("FIXTURE_CURL_LOG", fixture.root.path().join("curl.log"))
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
+        if let Some(wrapper) = wrapper {
+            command.env("RUSTC_WRAPPER", wrapper);
+        }
+        let output = command.output().unwrap();
+
+        assert!(
+            output.status.success(),
+            "RS_INFRA_SCCACHE={sccache}, GITHUB_ACTIONS={actions}, wrapper={wrapper:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!fixture.root.path().join("curl.log").exists());
+    }
+}
+
+#[test]
 fn test_latest_reports_missing_cache_configuration_and_rejects_non_checkout_manager_roots() {
     let fixture = Fixture::new();
     let no_cache = fixture
