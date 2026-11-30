@@ -140,6 +140,7 @@ esac
         let mut command = Command::new(env!("CARGO_BIN_EXE_rs-infra-tools"));
         command
             .args(args)
+            .current_dir(self.root.path())
             .env("PATH", path)
             .env("FIXTURE_REVISION", &self.revision)
             .env("FIXTURE_MANAGER", self.manager())
@@ -342,18 +343,11 @@ fn test_latest_uses_clean_sha_locked_local_ci_source_and_honors_cargo_target() {
         ])
         .env("RS_INFRA_SHARED_ROOT", fixture.manager())
         .env("FIXTURE_LOCAL_SOURCE_DIR", &candidate)
-        .env(
-            "FIXTURE_LOCAL_SOURCE",
-            "git@github.com:qubit-ltd/rs-infra-ci.git",
-        )
+        .env("FIXTURE_LOCAL_SOURCE", "ssh://git@github.com/qubit-ltd/rs-infra-ci.git")
         .env("CARGO_TARGET_DIR", &assigned_target)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("rs-infra: rs-infra-ci@abcdefabcdefabcdefabcdefabcdefabcdefabcd")
@@ -364,10 +358,7 @@ fn test_latest_uses_clean_sha_locked_local_ci_source_and_honors_cargo_target() {
     assert!(!git_log.contains(&format!("-C {} checkout", candidate.display())));
     let cargo_log = fs::read_to_string(fixture.root.path().join("cargo.log")).unwrap();
     for line in cargo_log.lines() {
-        assert!(
-            line.contains(&assigned_target.display().to_string()),
-            "{line}"
-        );
+        assert!(line.contains(&assigned_target.display().to_string()), "{line}");
     }
     let local_cache = fixture
         .root
@@ -385,8 +376,8 @@ fn test_latest_rejects_dirty_or_wrong_sha_local_tool_sources_before_building() {
         ("FIXTURE_LOCAL_DIRTY", "yes", "is dirty"),
         (
             "FIXTURE_LOCAL_SOURCE",
-            "https://example.invalid/wrong-origin.git",
-            "has origin https://example.invalid/wrong-origin.git",
+            "git@github.com:qubit-ltd/rs-infra-other.git",
+            "has origin git@github.com:qubit-ltd/rs-infra-other.git",
         ),
         (
             "FIXTURE_BAD_LOCAL_HEAD",
@@ -412,6 +403,104 @@ fn test_latest_rejects_dirty_or_wrong_sha_local_tool_sources_before_building() {
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected_error));
+        assert!(!fixture.root.path().join("cargo.log").exists());
+    }
+}
+
+#[test]
+fn test_latest_accepts_supported_github_remote_forms_for_local_sources() {
+    for remote in [
+        "https://github.com/qubit-ltd/rs-infra-ci.git",
+        "git@github.com:qubit-ltd/rs-infra-ci.git",
+        "ssh://git@github.com/qubit-ltd/rs-infra-ci.git",
+    ] {
+        let fixture = Fixture::new();
+        let candidate = add_local_ci_source(&fixture);
+        let output = fixture
+            .command(&[
+                "latest",
+                "--project",
+                fixture.root.path().join("project").to_str().unwrap(),
+                "--tool",
+                "rs-infra-ci",
+            ])
+            .env("RS_INFRA_SHARED_ROOT", fixture.manager())
+            .env("FIXTURE_LOCAL_SOURCE_DIR", &candidate)
+            .env("FIXTURE_LOCAL_SOURCE", remote)
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{remote}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let git_log = fs::read_to_string(fixture.root.path().join("git.log")).unwrap();
+        assert!(
+            !git_log.contains(&format!("-C {} fetch", candidate.display())),
+            "unexpected candidate fetch for {remote}: {git_log}"
+        );
+    }
+}
+
+#[test]
+fn test_latest_rejects_malformed_local_source_rows_before_building() {
+    let revision = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    let cases = [
+        (
+            "../local-candidate\thttps://github.com/qubit-ltd/rs-infra-ci.git\n",
+            "must contain relative path, repository URL, and revision",
+        ),
+        (
+            "../local-candidate\thttps://github.com/qubit-ltd/rs-infra-ci.git\tabc\n",
+            "40-character Git SHA",
+        ),
+        (
+            "SOURCE_PATH\thttps://github.com/qubit-ltd/rs-infra-ci.git\tabcdefabcdefabcdefabcdefabcdefabcdefabcd\n",
+            "must be relative",
+        ),
+        (
+            "../missing-checkout\thttps://github.com/qubit-ltd/rs-infra-ci.git\tabcdefabcdefabcdefabcdefabcdefabcdefabcd\n",
+            "does not exist",
+        ),
+        (
+            "../not-a-checkout\thttps://github.com/qubit-ltd/rs-infra-ci.git\tabcdefabcdefabcdefabcdefabcdefabcdefabcd\n",
+            "is not a Git checkout root",
+        ),
+        (
+            "../local-candidate\thttps://github.com/qubit-ltd/rs-infra-ci.git\tabcdefabcdefabcdefabcdefabcdefabcdefabcd\n../local-candidate\thttps://github.com/qubit-ltd/rs-infra-ci.git\tabcdefabcdefabcdefabcdefabcdefabcdefabcd\n",
+            "multiple local source entries",
+        ),
+    ];
+
+    for (table, expected_error) in cases {
+        let fixture = Fixture::new();
+        let candidate = add_local_ci_source(&fixture);
+        fs::create_dir_all(fixture.root.path().join("not-a-checkout")).unwrap();
+        let project = fixture.root.path().join("project");
+        let table_path = project.join(".infra/ci/local-path-dependencies.tsv");
+        let table = table.replace("SOURCE_PATH", candidate.to_str().unwrap());
+        let table = table.replace("\tabcdefabcdefabcdefabcdefabcdefabcdefabcd", &format!("\t{revision}"));
+        fs::write(&table_path, table).unwrap();
+        let output = fixture
+            .command(&[
+                "latest",
+                "--project",
+                project.to_str().unwrap(),
+                "--tool",
+                "rs-infra-ci",
+            ])
+            .env("RS_INFRA_SHARED_ROOT", fixture.manager())
+            .env("FIXTURE_LOCAL_SOURCE_DIR", candidate)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{expected_error}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected_error),
+            "expected {expected_error}; got: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert!(!fixture.root.path().join("cargo.log").exists());
     }
 }

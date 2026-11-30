@@ -765,7 +765,7 @@ class BootstrapDispatchTests(unittest.TestCase):
         for override, expected_error in (
             ({"FIXTURE_MANAGER_DIRTY": "yes"}, "checkout is dirty"),
             ({"FAKE_REVISION": "f" * 40}, "SHA mismatch"),
-            ({"FAKE_MANAGER_SOURCE": "https://example.invalid/wrong-origin.git"}, "origin mismatch"),
+            ({"FAKE_MANAGER_SOURCE": "git@github.com:qubit-ltd/rs-infra-other.git"}, "origin mismatch"),
         ):
             with self.subTest(expected_error=expected_error), tempfile.TemporaryDirectory(prefix="bootstrap-invalid-local-manager-") as temp:
                 root = Path(temp)
