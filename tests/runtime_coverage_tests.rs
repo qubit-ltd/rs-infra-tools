@@ -342,6 +342,10 @@ fn test_latest_uses_clean_sha_locked_local_ci_source_and_honors_cargo_target() {
         ])
         .env("RS_INFRA_SHARED_ROOT", fixture.manager())
         .env("FIXTURE_LOCAL_SOURCE_DIR", &candidate)
+        .env(
+            "FIXTURE_LOCAL_SOURCE",
+            "git@github.com:qubit-ltd/rs-infra-ci.git",
+        )
         .env("CARGO_TARGET_DIR", &assigned_target)
         .output()
         .unwrap();

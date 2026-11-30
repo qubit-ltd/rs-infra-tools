@@ -340,7 +340,7 @@ fn local_tool_source(project: &Path, tool: Tool) -> Result<Option<LocalToolSourc
             );
         }
         let remote = git_text(&source_path, &["remote", "get-url", "origin"])?;
-        if remote != expected_source {
+        if !same_github_repository(&remote, &expected_source) {
             bail!(
                 "local source for {} has origin {remote}, expected {expected_source}",
                 tool.name
@@ -370,6 +370,29 @@ fn local_tool_source(project: &Path, tool: Tool) -> Result<Option<LocalToolSourc
         });
     }
     Ok(matching)
+}
+
+/// Compares GitHub repository URLs independently of HTTPS or SSH transport.
+fn same_github_repository(left: &str, right: &str) -> bool {
+    github_repository_path(left)
+        .zip(github_repository_path(right))
+        .is_some_and(|(left, right)| left == right)
+}
+
+/// Returns the owner/repository identity for supported GitHub remote forms.
+fn github_repository_path(source: &str) -> Option<&str> {
+    let path = source
+        .strip_prefix("https://github.com/")
+        .or_else(|| source.strip_prefix("git@github.com:"))
+        .or_else(|| source.strip_prefix("ssh://git@github.com/"))?;
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut components = path.split('/');
+    let owner = components.next()?;
+    let repository = components.next()?;
+    if owner.is_empty() || repository.is_empty() || components.next().is_some() {
+        return None;
+    }
+    Some(path)
 }
 
 /// Runs Git in a repository and returns trimmed UTF-8 stdout.

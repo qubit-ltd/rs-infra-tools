@@ -22,6 +22,26 @@ cache_root="$cache_home/rs-infra"
 mkdir -p "$cache_root/sources" "$cache_root/tools" "$cache_root/locks" "$cache_root/build/manager"
 manager_repo=https://github.com/qubit-ltd/rs-infra-tools.git
 
+github_repository_path() {
+    local source="$1" path
+    case "$source" in
+        https://github.com/*) path=${source#https://github.com/} ;;
+        git@github.com:*) path=${source#git@github.com:} ;;
+        ssh://git@github.com/*) path=${source#ssh://git@github.com/} ;;
+        *) return 1 ;;
+    esac
+    path=${path%.git}
+    [[ "$path" == */* && "${path#*/}" != */* && "$path" != /* ]] || return 1
+    printf '%s\n' "$path"
+}
+
+same_github_repository() {
+    local expected_path actual_path
+    expected_path=$(github_repository_path "$1") || return 1
+    actual_path=$(github_repository_path "$2") || return 1
+    [[ "$expected_path" == "$actual_path" ]]
+}
+
 local_manager_root=
 local_manager_revision=
 resolve_local_manager() {
@@ -66,7 +86,7 @@ resolve_local_manager() {
             echo "error: cannot read local rs-infra-tools origin at $candidate" >&2
             return 2
         }
-        [[ "$actual_source" == "$manager_repo" ]] || {
+        same_github_repository "$actual_source" "$manager_repo" || {
             echo "error: local rs-infra-tools origin mismatch: expected $manager_repo, got $actual_source" >&2
             return 2
         }

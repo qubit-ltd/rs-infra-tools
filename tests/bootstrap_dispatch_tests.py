@@ -742,6 +742,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             )
             target = root / "assigned-target"
             env["CARGO_TARGET_DIR"] = str(target)
+            env["FAKE_MANAGER_SOURCE"] = "git@github.com:qubit-ltd/rs-infra-tools.git"
 
             result = self.run_bootstrap(bootstrap, env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
