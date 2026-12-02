@@ -44,6 +44,57 @@ is_checkout_root() {
     [[ "$candidate_root" == "$git_root" ]]
 }
 
+canonical_repository_url() {
+    local url=$1
+    case "$url" in
+        git@*:* ) url="${url#git@}"; url="${url/://}" ;;
+        ssh://git@* ) url="${url#ssh://git@}" ;;
+        https://* ) url="${url#https://}" ;;
+        http://* ) url="${url#http://}" ;;
+    esac
+    url=${url%/}
+    printf '%s\n' "${url%.git}"
+}
+
+validate_existing_checkout() {
+    local relative_path=$1 target=$2 expected_url=$3 expected_revision=$4
+    local actual_revision actual_status actual_url expected_canonical actual_canonical
+    if ! is_checkout_root "$target"; then
+        echo "error: dependency '$relative_path' is not a Git checkout root (expected $expected_revision)" >&2
+        return 1
+    fi
+    actual_url=$(git -C "$target" remote get-url origin 2>&1) || {
+        echo "error: cannot read origin for '$relative_path': $actual_url" >&2
+        return 1
+    }
+    expected_canonical=$(canonical_repository_url "$expected_url")
+    actual_canonical=$(canonical_repository_url "$actual_url")
+    if [[ "$actual_canonical" != "$expected_canonical" ]]; then
+        echo "error: dependency '$relative_path' origin mismatch: actual $actual_url; expected $expected_url" >&2
+        return 1
+    fi
+    actual_revision=$(git -C "$target" rev-parse HEAD 2>&1) || {
+        echo "error: cannot read HEAD for '$relative_path': $actual_revision" >&2
+        return 1
+    }
+    if [[ "$actual_revision" != "$expected_revision" ]]; then
+        echo "error: dependency '$relative_path' HEAD mismatch: actual $actual_revision; expected $expected_revision" >&2
+        return 1
+    fi
+    if actual_status=$(git -C "$target" status --porcelain 2>&1); then
+        :
+    else
+        local status_exit=$?
+        echo "error: cannot read working-tree status for '$relative_path' (exit $status_exit): $actual_status" >&2
+        return 1
+    fi
+    if [[ -n "$actual_status" ]]; then
+        echo "error: dependency '$relative_path' is dirty at $actual_revision; expected clean checkout at $expected_revision" >&2
+        printf 'actual status:\n%s\n' "$actual_status" >&2
+        return 1
+    fi
+}
+
 while IFS=$'\t' read -r relative_path repository_url revision; do
     [[ -z "$relative_path" || "$relative_path" == \#* ]] && continue
     revision=${revision%$'\r'}
@@ -59,33 +110,11 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
             echo "error: locked dependency '$relative_path' is missing (expected $revision)" >&2
             exit 1
         fi
-        if ! is_checkout_root "$target"; then
-            echo "error: locked dependency '$relative_path' is not a Git checkout root (expected $revision)" >&2
-            exit 1
-        fi
-        actual_revision=$(git -C "$target" rev-parse HEAD 2>&1) || {
-            echo "error: cannot read HEAD for '$relative_path': $actual_revision" >&2
-            exit 1
-        }
-        if [[ "$actual_revision" != "$revision" ]]; then
-            echo "error: locked dependency '$relative_path' HEAD mismatch: actual $actual_revision; expected $revision" >&2
-            exit 1
-        fi
-        if actual_status=$(git -C "$target" status --porcelain 2>&1); then
-            :
-        else
-            status_exit=$?
-            echo "error: cannot read working-tree status for '$relative_path' (exit $status_exit): $actual_status" >&2
-            exit 1
-        fi
-        if [[ -n "$actual_status" ]]; then
-            echo "error: locked dependency '$relative_path' is dirty at $actual_revision; expected clean checkout at $revision" >&2
-            printf 'actual status:\n%s\n' "$actual_status" >&2
-            exit 1
-        fi
+        validate_existing_checkout "$relative_path" "$target" "$repository_url" "$revision"
         continue
     fi
     if is_checkout_root "$target"; then
+        validate_existing_checkout "$relative_path" "$target" "$repository_url" "$revision"
         continue
     elif [[ -e "$target" || -L "$target" ]]; then
         echo "error: refusing to replace existing dependency path '$relative_path'" >&2

@@ -46,14 +46,96 @@ fn test_local_path_dependencies_are_pinned_and_strictly_checked() {
     let mismatched_revision = "0".repeat(40);
     write_config(&project, "../dependency", "/mock/dependency.git", &mismatched_revision);
     let reuse = run_helper(&script, &project, &bin, REVISION, &[], &[]);
-    assert!(reuse.status.success(), "{}", String::from_utf8_lossy(&reuse.stderr));
+    assert!(!reuse.status.success());
+    assert!(String::from_utf8_lossy(&reuse.stderr).contains("HEAD mismatch"));
     assert_eq!(
         fs::read_to_string(checkout.join("fixture.txt")).unwrap(),
         "mock source\n"
     );
     let mismatch = run_helper(&script, &project, &bin, REVISION, &["--check-locked"], &[]);
     assert!(!mismatch.status.success());
-    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("locked dependency '../dependency' HEAD mismatch"));
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("dependency '../dependency' HEAD mismatch"));
+}
+
+#[test]
+fn test_existing_checkout_is_validated_in_prepare_and_locked_modes() {
+    for mode in ["prepare", "--check-locked"] {
+        for (case, head, origin, dirty, expected_error) in [
+            (
+                "wrong SHA",
+                "ffffffffffffffffffffffffffffffffffffffff",
+                "git@github.com:mock/dependency.git",
+                false,
+                Some("HEAD mismatch"),
+            ),
+            (
+                "wrong origin",
+                REVISION,
+                "git@github.com:mock/other.git",
+                false,
+                Some("origin mismatch"),
+            ),
+            (
+                "dirty",
+                REVISION,
+                "git@github.com:mock/dependency.git",
+                true,
+                Some("dirty"),
+            ),
+            (
+                "match",
+                REVISION,
+                "ssh://git@github.com/mock/dependency.git",
+                false,
+                None,
+            ),
+        ] {
+            let directory = tempdir().expect("temporary directory");
+            let project = directory.path().join("project");
+            let checkout = directory.path().join("dependency");
+            let bin = directory.path().join("bin");
+            fs::create_dir_all(project.join(".infra/ci")).expect("project CI directory");
+            fs::create_dir_all(checkout.join(".git")).expect("existing checkout");
+            fs::write(checkout.join("fixture.txt"), "preserve existing content\n").unwrap();
+            if dirty {
+                fs::write(checkout.join("untracked.txt"), "dirty\n").unwrap();
+            }
+            fs::create_dir_all(&bin).expect("mock command directory");
+            write_config(
+                &project,
+                "../dependency",
+                "https://github.com/mock/dependency.git",
+                REVISION,
+            );
+            install_mock_git(&bin);
+
+            let args = if mode == "prepare" {
+                &[][..]
+            } else {
+                &["--check-locked"][..]
+            };
+            let output = run_helper_with_origin(&helper_script(), &project, &bin, head, origin, args);
+            match expected_error {
+                Some(error) => {
+                    assert!(!output.status.success(), "{mode} accepted {case}");
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr).contains(error),
+                        "{mode} {case}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                None => assert!(
+                    output.status.success(),
+                    "{mode} rejected match: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            }
+            assert_eq!(
+                fs::read_to_string(checkout.join("fixture.txt")).unwrap(),
+                "preserve existing content\n"
+            );
+        }
+    }
 }
 
 #[test]
@@ -413,6 +495,28 @@ fn run_helper(
     command.output().expect("run dependency preparation helper")
 }
 
+fn run_helper_with_origin(
+    script: &Path,
+    project: &Path,
+    bin: &Path,
+    head: &str,
+    origin: &str,
+    args: &[&str],
+) -> std::process::Output {
+    let mut command = Command::new("bash");
+    command
+        .arg(script)
+        .args(args)
+        .env("PATH", prepend_path(bin))
+        .env("MOCK_GIT_HEAD", head)
+        .env("MOCK_GIT_ORIGIN", origin)
+        .env("RS_INFRA_PROJECT_ROOT", project)
+        .env("RS_INFRA_SHARED_ROOT", env!("CARGO_MANIFEST_DIR"))
+        .env("RS_INFRA_CLEANUP_OWNER_PID", "test")
+        .env("RS_INFRA_NETWORK_MAX_ATTEMPTS", "1");
+    command.output().expect("run dependency preparation helper")
+}
+
 fn prepend_path(bin: &Path) -> std::ffi::OsString {
     let mut paths = vec![bin.to_path_buf()];
     if let Some(existing) = std::env::var_os("PATH") {
@@ -454,7 +558,13 @@ if [[ "$1" == -C ]]; then
     checkout=$2
     shift 2
     case "$1" in
-        remote|checkout) exit 0 ;;
+        remote)
+            if [[ "${2:-}" == get-url && "${3:-}" == origin ]]; then
+                printf '%s\n' "${MOCK_GIT_ORIGIN:-/mock/dependency.git}"
+            fi
+            exit 0
+            ;;
+        checkout) exit 0 ;;
         rev-parse)
             if [[ "${2:-}" == --show-toplevel ]]; then
                 cursor=$checkout
