@@ -42,111 +42,13 @@ same_github_repository() {
     [[ "$expected_path" == "$actual_path" ]]
 }
 
-local_manager_root=
-local_manager_revision=
-local_manager_pin_declared=false
-local_manager_pin_path=
-local_manager_pin_revision=
-resolve_local_manager() {
-    local table="$project_root/.infra/ci/local-path-dependencies.tsv"
-    [[ -f "$table" ]] || return 1
-    local relative_path source revision line_number=0 found=false missing=false
-    while IFS=$'\t' read -r relative_path source revision; do
-        line_number=$((line_number + 1))
-        relative_path=${relative_path%$'\r'}
-        source=${source%$'\r'}
-        revision=${revision%$'\r'}
-        [[ -z "$relative_path" || "$relative_path" == \#* ]] && continue
-        [[ -n "$source" && -n "$revision" ]] || {
-            echo "error: invalid local path dependency entry at $table:$line_number" >&2
-            return 2
-        }
-        [[ "$source" == "$manager_repo" ]] || continue
-        [[ "$found" == false ]] || {
-            echo "error: multiple rs-infra-tools entries in $table" >&2
-            return 2
-        }
-        [[ "$relative_path" != /* && "$relative_path" != *$'\t'* && "$revision" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "error: rs-infra-tools local source requires a relative path and exact lowercase Git SHA" >&2
-            return 2
-        }
-        local candidate="$project_root/$relative_path" git_root actual_source actual_revision actual_status
-        found=true
-        local_manager_pin_declared=true
-        local_manager_pin_path=$candidate
-        local_manager_pin_revision=$revision
-        if [[ ! -e "$candidate" && ! -L "$candidate" ]]; then
-            missing=true
-            continue
-        fi
-        [[ -d "$candidate" && ( -d "$candidate/.git" || -f "$candidate/.git" ) ]] || {
-            echo "error: local rs-infra-tools source is not a Git checkout root at $candidate" >&2
-            return 2
-        }
-        candidate=$(cd "$candidate" && pwd -P) || return 2
-        git_root=$(git -C "$candidate" rev-parse --show-toplevel 2>/dev/null) || {
-            echo "error: cannot resolve local rs-infra-tools Git root at $candidate" >&2
-            return 2
-        }
-        git_root=$(cd "$git_root" && pwd -P) || return 2
-        [[ "$git_root" == "$candidate" ]] || {
-            echo "error: local rs-infra-tools source is not a checkout root: $candidate" >&2
-            return 2
-        }
-        actual_source=$(git -C "$candidate" remote get-url origin 2>/dev/null) || {
-            echo "error: cannot read local rs-infra-tools origin at $candidate" >&2
-            return 2
-        }
-        same_github_repository "$actual_source" "$manager_repo" || {
-            echo "error: local rs-infra-tools origin mismatch: expected $manager_repo, got $actual_source" >&2
-            return 2
-        }
-        actual_revision=$(git -C "$candidate" rev-parse HEAD 2>/dev/null) || return 2
-        [[ "$actual_revision" == "$revision" ]] || {
-            echo "error: local rs-infra-tools SHA mismatch: expected $revision, got $actual_revision" >&2
-            return 2
-        }
-        actual_status=$(git -C "$candidate" status --porcelain --untracked-files=all 2>/dev/null) || return 2
-        [[ -z "$actual_status" ]] || {
-            echo "error: local rs-infra-tools checkout is dirty at $revision:" >&2
-            printf '%s\n' "$actual_status" >&2
-            return 2
-        }
-        local_manager_root=$candidate
-        local_manager_revision=$revision
-    done < "$table"
-    [[ "$found" == true ]] || return 1
-    [[ "$missing" == false ]] || return 3
-}
-
-local_manager_selected=false
-manager_pin_fallback=false
 bootstrap_update=false
 if [[ "$entrypoint" == ".infra/bin/bootstrap-update.sh" ]]; then
-    # Refresh the installed bootstrap from upstream even if a CI pin is stale.
     bootstrap_update=true
-elif resolve_local_manager; then
-    local_manager_selected=true
-else
-    resolve_status=$?
-    if [[ "$resolve_status" == 3 && "$local_manager_pin_declared" == true && "$entrypoint" == ".infra/bin/prepare-local-path-dependencies.sh" ]]; then
-        for arg in "$@"; do
-            if [[ "$arg" == --check-locked ]]; then
-                echo "error: locked rs-infra-tools source is missing at $local_manager_pin_path (expected $local_manager_pin_revision)" >&2
-                exit 1
-            fi
-        done
-        manager_pin_fallback=true
-    elif [[ "$resolve_status" == 3 && "$local_manager_pin_declared" == true ]]; then
-        echo "error: pinned rs-infra-tools source is missing at $local_manager_pin_path (expected $local_manager_pin_revision); run .infra/bin/prepare-local-path-dependencies.sh first" >&2
-        exit 1
-    else
-        [[ "$resolve_status" == 1 ]] || exit "$resolve_status"
-    fi
 fi
 
 manager_bin=
-if [[ "$bootstrap_update" == false && "$local_manager_pin_declared" == false && "$local_manager_selected" == false && -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
+if [[ "$bootstrap_update" == false && -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
     shared_root=$RS_INFRA_SHARED_ROOT
     manager_bin=$RS_INFRA_TOOLS_BIN
 else
@@ -163,19 +65,11 @@ else
             delay=$((delay * 2)); attempt=$((attempt + 1))
         done
     }
-    if [[ "$local_manager_selected" == true ]]; then
-        manager_revision=$local_manager_revision
-        shared_root=$local_manager_root
-    elif [[ "$manager_pin_fallback" == true ]]; then
-        manager_revision=$local_manager_pin_revision
-        shared_root="$cache_root/sources/rs-infra-tools/$manager_revision"
-    else
-        manager_revision=$(infra_retry "resolve rs-infra-tools main revision" git ls-remote "$manager_repo" refs/heads/main | awk 'NR == 1 { print $1 }')
-        [[ "$manager_revision" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "error: unable to resolve rs-infra-tools main revision" >&2; exit 1;
-        }
-        shared_root="$cache_root/sources/rs-infra-tools/$manager_revision"
-    fi
+    manager_revision=$(infra_retry "resolve rs-infra-tools main revision" git ls-remote "$manager_repo" refs/heads/main | awk 'NR == 1 { print $1 }')
+    [[ "$manager_revision" =~ ^[0-9a-f]{40}$ ]] || {
+        echo "error: unable to resolve rs-infra-tools main revision" >&2; exit 1;
+    }
+    shared_root="$cache_root/sources/rs-infra-tools/$manager_revision"
     lock="$cache_root/locks/manager-$manager_revision.lock"
     lock_timeout_seconds=${RS_INFRA_BOOTSTRAP_LOCK_TIMEOUT_SECONDS-600}
     [[ "$lock_timeout_seconds" =~ ^[0-9]+$ ]] || {
@@ -233,40 +127,38 @@ else
         sleep 1
     done
 
-    if [[ "$local_manager_selected" == false ]]; then
-        if [[ ! -e "$shared_root" ]]; then
-            mkdir -p "$(dirname "$shared_root")"
-            git init "$shared_root" >/dev/null
-            git -C "$shared_root" remote add origin "$manager_repo"
-        elif [[ ! -d "$shared_root/.git" ]]; then
-            echo "error: cached rs-infra-tools source is not a Git repository at $shared_root" >&2
-            exit 1
-        fi
-        cached_source=$(git -C "$shared_root" remote get-url origin 2>/dev/null) || {
-            echo "error: cannot read cached rs-infra-tools origin at $shared_root" >&2
-            exit 1
-        }
-        same_github_repository "$cached_source" "$manager_repo" || {
-            echo "error: cached rs-infra-tools origin mismatch: expected $manager_repo, got $cached_source" >&2
-            exit 1
-        }
-        cached_status=$(git -C "$shared_root" status --porcelain --untracked-files=all 2>/dev/null) || {
-            echo "error: cannot inspect cached rs-infra-tools checkout at $shared_root" >&2
-            exit 1
-        }
-        [[ -z "$cached_status" ]] || {
-            echo "error: cached rs-infra-tools checkout is dirty at $shared_root:" >&2
-            printf '%s\n' "$cached_status" >&2
-            exit 1
-        }
-        if ! git -C "$shared_root" cat-file -e "$manager_revision^{commit}" 2>/dev/null; then
-            infra_retry "fetch rs-infra-tools revision" git -C "$shared_root" fetch --force --depth 1 origin "$manager_revision"
-        fi
-        git -C "$shared_root" checkout --force --detach "$manager_revision" >/dev/null
-        [[ "$(git -C "$shared_root" rev-parse HEAD)" == "$manager_revision" ]] || {
-            echo "error: cached rs-infra-tools checkout does not match $manager_revision" >&2; exit 1;
-        }
+    if [[ ! -e "$shared_root" ]]; then
+        mkdir -p "$(dirname "$shared_root")"
+        git init "$shared_root" >/dev/null
+        git -C "$shared_root" remote add origin "$manager_repo"
+    elif [[ ! -d "$shared_root/.git" ]]; then
+        echo "error: cached rs-infra-tools source is not a Git repository at $shared_root" >&2
+        exit 1
     fi
+    cached_source=$(git -C "$shared_root" remote get-url origin 2>/dev/null) || {
+        echo "error: cannot read cached rs-infra-tools origin at $shared_root" >&2
+        exit 1
+    }
+    same_github_repository "$cached_source" "$manager_repo" || {
+        echo "error: cached rs-infra-tools origin mismatch: expected $manager_repo, got $cached_source" >&2
+        exit 1
+    }
+    cached_status=$(git -C "$shared_root" status --porcelain --untracked-files=all 2>/dev/null) || {
+        echo "error: cannot inspect cached rs-infra-tools checkout at $shared_root" >&2
+        exit 1
+    }
+    [[ -z "$cached_status" ]] || {
+        echo "error: cached rs-infra-tools checkout is dirty at $shared_root:" >&2
+        printf '%s\n' "$cached_status" >&2
+        exit 1
+    }
+    if ! git -C "$shared_root" cat-file -e "$manager_revision^{commit}" 2>/dev/null; then
+        infra_retry "fetch rs-infra-tools revision" git -C "$shared_root" fetch --force --depth 1 origin "$manager_revision"
+    fi
+    git -C "$shared_root" checkout --force --detach "$manager_revision" >/dev/null
+    [[ "$(git -C "$shared_root" rev-parse HEAD)" == "$manager_revision" ]] || {
+        echo "error: cached rs-infra-tools checkout does not match $manager_revision" >&2; exit 1;
+    }
     if [[ "$bootstrap_update" == false ]]; then
         manager_bin="$cache_root/tools/rs-infra-tools/$manager_revision/$(rustc -vV | awk '/^host:/ { print $2 }')/$(rustc --version | tr ' /' '__')/bin/rs-infra-tools"
     fi

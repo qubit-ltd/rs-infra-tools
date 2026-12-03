@@ -16,7 +16,7 @@ BOOTSTRAP = REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh"
 
 
 class BootstrapDispatchTests(unittest.TestCase):
-    def make_git_pin_fixture(self, root: Path, include_pin: bool = True) -> tuple[dict[str, str], str, str, dict[str, tuple[Path, str]]]:
+    def make_git_pin_fixture(self, root: Path) -> tuple[dict[str, str], str, str, dict[str, tuple[Path, str]]]:
         """Build real remotes so bootstrap fetches the declared manager commit."""
         remotes = root / "remotes"
         remotes.mkdir()
@@ -117,10 +117,8 @@ class BootstrapDispatchTests(unittest.TestCase):
         git("--git-dir", str(manager_remote), "symbolic-ref", "HEAD", "refs/heads/main")
         repos["rs-infra-tools"] = (manager_remote, pin_revision)
 
-        entries = []
-        if include_pin:
-            entries.append(("../deps/rs-infra-tools", "rs-infra-tools", pin_revision))
-        for name in ("rs-infra-ci", "rs-infra-coverage", "rs-infra-style"):
+        entries = [("../deps/rs-infra-tools", "rs-infra-tools", pin_revision)]
+        for name in ("rs-infra-ci", "rs-infra-style", "rs-operation"):
             remote = remotes / f"{name}.git"
             work = root / f"{name}-work"
             git("init", "--bare", str(remote))
@@ -1236,89 +1234,32 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertIn(str(backup), stderr)
             self.assertIn(str(next(lock.glob("transaction.*")) / "child-run.lock"), stderr)
 
-    def test_pinned_manager_prepares_four_repositories_cold_and_warm(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-pin-") as temp:
+    def test_legacy_infra_pins_are_ignored_and_real_path_dependencies_are_prepared(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-path-dependencies-") as temp:
             root = Path(temp)
-            env, pin_revision, main_revision, repos = self.make_git_pin_fixture(root)
-            project = Path(env["RS_INFRA_PROJECT_ROOT"])
-            injected = root / "injected-manager"
-            (injected / ".infra/lib").mkdir(parents=True)
-            fake_helper = injected / ".infra/lib/prepare-local-path-dependencies.sh"
-            fake_helper.write_text('#!/usr/bin/env bash\nprintf "injected\\n" >> "$HELPER_REVISION_LOG"\n', encoding="utf-8")
-            fake_helper.chmod(0o755)
-            fake_bin = root / "injected-tools"
-            fake_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            fake_bin.chmod(0o755)
-            env.update(RS_INFRA_SHARED_ROOT=str(injected), RS_INFRA_TOOLS_BIN=str(fake_bin))
-
-            cold = self.run_git_pin_prepare(env)
-            self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
-            warm = self.run_git_pin_prepare(env)
-            self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
-
-            self.assertEqual(
-                (root / "helper-revisions.log").read_text(encoding="utf-8").splitlines(),
-                [pin_revision, pin_revision],
-            )
-            git_log = (root / "git.log").read_text(encoding="utf-8")
-            self.assertNotIn("ls-remote", git_log)
-            self.assertNotIn("injected", (root / "helper-revisions.log").read_text(encoding="utf-8"))
-            self.assertNotEqual(pin_revision, main_revision)
-            for name, (_, revision) in repos.items():
-                checkout = root / "deps" / name
-                self.assertEqual(subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip(), revision)
-                self.assertEqual(subprocess.check_output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"], text=True), "")
-            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
-
-    def test_missing_pinned_manager_object_and_locked_missing_path_fail_without_main_fallback(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-missing-") as temp:
-            root = Path(temp)
-            env, _, _, _ = self.make_git_pin_fixture(root)
-            project = Path(env["RS_INFRA_PROJECT_ROOT"])
-            table = project / ".infra/ci/local-path-dependencies.tsv"
-            rows = table.read_text(encoding="utf-8").splitlines()
-            fields = rows[0].split("\t")
-            fields[2] = "f" * 40
-            rows[0] = "\t".join(fields)
-            table.write_text("\n".join(rows) + "\n", encoding="utf-8")
-            result = self.run_git_pin_prepare(env)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("fetch rs-infra-tools revision", result.stderr)
-            git_log = (root / "git.log").read_text(encoding="utf-8") if (root / "git.log").exists() else ""
-            self.assertNotIn("ls-remote", git_log)
-            self.assertFalse((project.parent / "deps/rs-infra-tools").exists())
-
-        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-locked-missing-") as temp:
-            root = Path(temp)
-            env, pin_revision, _, _ = self.make_git_pin_fixture(root)
-            project = Path(env["RS_INFRA_PROJECT_ROOT"])
-            result = self.run_git_pin_prepare(env, "--check-locked")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(pin_revision, result.stderr)
-            self.assertIn("locked rs-infra-tools source is missing", result.stderr)
-            self.assertFalse((project / "target").exists())
-
-    def test_real_main_discovery_remains_for_projects_without_a_manager_pin(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-main-") as temp:
-            root = Path(temp)
-            env, _, main_revision, repos = self.make_git_pin_fixture(root, include_pin=False)
+            env, _, main_revision, repos = self.make_git_pin_fixture(root)
             result = self.run_git_pin_prepare(env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("ls-remote", (root / "git.log").read_text(encoding="utf-8"))
             self.assertEqual((root / "helper-revisions.log").read_text(encoding="utf-8").splitlines(), [main_revision])
-            for name in ("rs-infra-ci", "rs-infra-coverage", "rs-infra-style"):
-                self.assertEqual(
-                    subprocess.check_output(
-                        ["git", "-C", str(root / "deps" / name), "rev-parse", "HEAD"], text=True
-                    ).strip(),
-                    repos[name][1],
-                )
-            self.assertFalse((root / "deps/rs-infra-tools").exists())
+            for name in ("rs-infra-tools", "rs-infra-ci", "rs-infra-style"):
+                self.assertFalse((root / "deps" / name).exists())
+            checkout = root / "deps/rs-operation"
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip(),
+                repos["rs-operation"][1],
+            )
+            locked = self.run_git_pin_prepare(env, "--check-locked")
+            self.assertEqual(locked.returncode, 0, locked.stdout + locked.stderr)
+            (checkout / ".unexpected").write_text("dirty", encoding="utf-8")
+            dirty = self.run_git_pin_prepare(env, "--check-locked")
+            self.assertNotEqual(dirty.returncode, 0)
+            self.assertIn("dirty", dirty.stderr)
 
-    def test_unpinned_legacy_shared_manager_injection_remains_available(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="bootstrap-legacy-shared-manager-") as temp:
+    def test_nested_shared_manager_injection_remains_available(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-shared-manager-") as temp:
             root = Path(temp)
-            env, _, _, _ = self.make_git_pin_fixture(root, include_pin=False)
+            env, _, _, _ = self.make_git_pin_fixture(root)
             injected = root / "injected-manager"
             (injected / ".infra/lib").mkdir(parents=True)
             helper = injected / ".infra/lib/prepare-local-path-dependencies.sh"
@@ -1331,69 +1272,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             result = self.run_git_pin_prepare(env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((root / "helper-revisions.log").read_text(encoding="utf-8").splitlines(), ["injected"])
-            git_log = (root / "git.log").read_text(encoding="utf-8") if (root / "git.log").exists() else ""
-            self.assertNotIn("ls-remote", git_log)
-
-    def test_non_prepare_entry_rejects_missing_pinned_manager_without_main_fallback(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="bootstrap-manager-missing-entry-") as temp:
-            root = Path(temp)
-            env, pin_revision, _, _ = self.make_git_pin_fixture(root)
-            project = Path(env["RS_INFRA_PROJECT_ROOT"])
-            result = subprocess.run(
-                ["bash", str(BOOTSTRAP), ".infra/bin/infra-tool.sh"],
-                env=env, capture_output=True, text=True, timeout=10,
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(pin_revision, result.stderr)
-            self.assertIn("run .infra/bin/prepare-local-path-dependencies.sh first", result.stderr)
-            self.assertFalse((project / "target").exists())
-            git_log = (root / "git.log").read_text(encoding="utf-8") if (root / "git.log").exists() else ""
-            self.assertNotIn("ls-remote", git_log)
-
-    def test_nonignored_hidden_dependency_file_fails_on_cold_and_warm_pinned_prepare(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-dirty-hidden-") as temp:
-            root = Path(temp)
-            env, pin_revision, _, _ = self.make_git_pin_fixture(root)
-            project = Path(env["RS_INFRA_PROJECT_ROOT"])
-            table = project / ".infra/ci/local-path-dependencies.tsv"
-            pinned_row, *other_rows = table.read_text(encoding="utf-8").splitlines()
-            table.write_text("\n".join(other_rows) + "\n", encoding="utf-8")
-
-            dirty = root / "deps/rs-infra-ci"
-            dirty.parent.mkdir(parents=True)
-            remote_url = "https://github.com/qubit-ltd/rs-infra-ci.git"
-            subprocess.run([shutil.which("git") or "git", "clone", remote_url, str(dirty)], env=env,
-                           capture_output=True, text=True, check=True, timeout=10)
-            hidden = dirty / ".not-ignored-fixture"
-            hidden.write_text("dirty", encoding="utf-8")
-
-            injected = root / "old-shared-manager"
-            (injected / ".infra/lib").mkdir(parents=True)
-            old_helper_log = root / "old-helper.log"
-            old_helper = injected / ".infra/lib/prepare-local-path-dependencies.sh"
-            old_helper.write_text(
-                '#!/usr/bin/env bash\nprintf "accepted\\n" >> "$OLD_HELPER_LOG"\n', encoding="utf-8"
-            )
-            old_helper.chmod(0o755)
-            old_tools = root / "old-tools"
-            old_tools.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            old_tools.chmod(0o755)
-            env.update(RS_INFRA_SHARED_ROOT=str(injected), RS_INFRA_TOOLS_BIN=str(old_tools), OLD_HELPER_LOG=str(old_helper_log))
-
-            old_candidate = self.run_git_pin_prepare(env)
-            self.assertEqual(old_candidate.returncode, 0, old_candidate.stdout + old_candidate.stderr)
-            self.assertEqual(old_helper_log.read_text(encoding="utf-8").splitlines(), ["accepted"])
-            self.assertFalse((root / "helper-revisions.log").exists())
-
-            table.write_text("\n".join([pinned_row, *other_rows]) + "\n", encoding="utf-8")
-            first = self.run_git_pin_prepare(env)
-            self.assertNotEqual(first.returncode, 0)
-            self.assertIn("dirty", first.stderr)
-            second = self.run_git_pin_prepare(env)
-            self.assertNotEqual(second.returncode, 0)
-            self.assertIn("dirty", second.stderr)
-            self.assertEqual((root / "helper-revisions.log").read_text(encoding="utf-8").splitlines(), [pin_revision, pin_revision])
-            self.assertEqual(subprocess.check_output([shutil.which("git") or "git", "-C", str(dirty), "status", "--porcelain", "--untracked-files=all"], text=True), "?? .not-ignored-fixture\n")
+            self.assertFalse((root / "git.log").exists())
 
     def test_stable_update_script_initializes_project_without_infra(self) -> None:
         with tempfile.TemporaryDirectory(prefix="stable-update-initialize-") as temp:
@@ -1623,12 +1502,17 @@ class BootstrapDispatchTests(unittest.TestCase):
             package = shared / "assets/project-bootstrap"
             package.mkdir(parents=True)
             (shared / ".git").mkdir()
+            (shared / ".infra/lib").mkdir(parents=True)
+            tool = shared / ".infra/lib/infra-tool.sh"
+            tool.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            tool.chmod(0o755)
             (package / "sync.py").write_text(
                 "import os, sys\n"
                 "print(os.environ['RS_INFRA_SOURCE_REVISION'], *sys.argv[1:], sep='\\n')\n",
                 encoding="utf-8",
             )
             cargo = root / "bin/cargo"
+            cargo_script = cargo.read_text(encoding="utf-8")
             cargo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$CARGO_LOG"\nexit 7\n', encoding="utf-8")
             env |= {
                 "RS_INFRA_SHARED_ROOT": str(root / "local"),
@@ -1654,9 +1538,14 @@ class BootstrapDispatchTests(unittest.TestCase):
             git_log = Path(env["GIT_LOG"]).read_text()
             self.assertEqual(git_log.count("ls-remote https://github.com/qubit-ltd/rs-infra-tools.git refs/heads/main"), 3)
             self.assertNotIn(f"-C {root / 'local'}", git_log)
-            result = self.run_bootstrap(bootstrap, env)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("SHA mismatch", result.stderr)
+            cargo.write_text(cargo_script, encoding="utf-8")
+            result = self.run_bootstrap(
+                bootstrap, {key: value for key, value in env.items() if key not in {
+                    "RS_INFRA_SHARED_ROOT", "RS_INFRA_TOOLS_BIN",
+                }},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn(f"-C {root / 'local'}", Path(env["GIT_LOG"]).read_text())
 
     def test_infra_tool_wrapper_runs_cached_platform_binary(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-platform-") as temp:
@@ -2152,78 +2041,6 @@ class BootstrapDispatchTests(unittest.TestCase):
                     self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
                     self.assertEqual(len((root / "cache" / "cargo.log").read_text().splitlines()), 2)
                     self.assertEqual((root / "cache" / "downstream-env.log").read_text().splitlines(), [expected, expected])
-
-    def test_bootstrap_uses_clean_locked_manager_checkout_without_git_fetch(self) -> None:
-        bootstrap = REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh"
-        with tempfile.TemporaryDirectory(prefix="bootstrap-local-manager-") as temp:
-            root = Path(temp)
-            env, revision, _ = self.make_bootstrap_fixture(root, bootstrap)
-            project = Path(env["RS_INFRA_PROJECT_ROOT"])
-            manager = root / "manager"
-            (manager / ".git").mkdir(parents=True)
-            (manager / ".infra/bin").mkdir(parents=True)
-            (manager / ".infra/lib").mkdir(parents=True)
-            (manager / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
-            helper = manager / ".infra/lib/infra-tool.sh"
-            helper.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$DOWNSTREAM_ENV_LOG\"\n")
-            helper.chmod(0o755)
-            config = project / ".infra/ci/local-path-dependencies.tsv"
-            config.parent.mkdir(parents=True, exist_ok=True)
-            config.write_text(
-                f"../manager\thttps://github.com/qubit-ltd/rs-infra-tools.git\t{revision}\n",
-                encoding="utf-8",
-            )
-            target = root / "assigned-target"
-            env["CARGO_TARGET_DIR"] = str(target)
-            for index, source in enumerate((
-                "https://github.com/qubit-ltd/rs-infra-tools.git",
-                "git@github.com:qubit-ltd/rs-infra-tools.git",
-                "ssh://git@github.com/qubit-ltd/rs-infra-tools.git",
-            )):
-                with self.subTest(source=source):
-                    env["FAKE_MANAGER_SOURCE"] = source
-                    result = self.run_bootstrap(bootstrap, env)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    git_log = (root / "cache" / "git.log").read_text(encoding="utf-8")
-                    self.assertIn("remote get-url origin", git_log)
-                    self.assertIn("status --porcelain --untracked-files=all", git_log)
-                    self.assertNotIn("ls-remote", git_log)
-                    self.assertNotIn(" fetch ", git_log)
-                    self.assertNotIn(" checkout ", git_log)
-                    cargo_lines = (root / "cache" / "cargo.log").read_text(encoding="utf-8").splitlines()
-                    self.assertEqual(len(cargo_lines), 2)
-                    self.assertTrue(all(line.split("|")[1] == str(target) for line in cargo_lines))
-                    self.assertEqual(
-                        (root / "cache" / "downstream-env.log").read_text(encoding="utf-8").splitlines(),
-                        [""] * (index + 1),
-                    )
-
-    def test_bootstrap_rejects_dirty_or_mismatched_local_manager_checkout(self) -> None:
-        bootstrap = REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh"
-        for override, expected_error in (
-            ({"FIXTURE_MANAGER_DIRTY": "yes"}, "checkout is dirty"),
-            ({"FAKE_REVISION": "f" * 40}, "SHA mismatch"),
-            ({"FAKE_MANAGER_SOURCE": "git@github.com:qubit-ltd/rs-infra-other.git"}, "origin mismatch"),
-        ):
-            with self.subTest(expected_error=expected_error), tempfile.TemporaryDirectory(prefix="bootstrap-invalid-local-manager-") as temp:
-                root = Path(temp)
-                env, revision, _ = self.make_bootstrap_fixture(root, bootstrap)
-                project = Path(env["RS_INFRA_PROJECT_ROOT"])
-                manager = root / "manager"
-                (manager / ".git").mkdir(parents=True)
-                (manager / ".infra/bin").mkdir(parents=True)
-                (manager / ".infra/lib").mkdir(parents=True)
-                (manager / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
-                config = project / ".infra/ci/local-path-dependencies.tsv"
-                config.parent.mkdir(parents=True, exist_ok=True)
-                config.write_text(
-                    f"../manager\thttps://github.com/qubit-ltd/rs-infra-tools.git\t{revision}\n",
-                    encoding="utf-8",
-                )
-                result = self.run_bootstrap(bootstrap, env | override)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(expected_error, result.stderr)
-                self.assertFalse((root / "cache" / "cargo.log").exists())
 
     def test_bootstrap_fixture_ignores_outer_cache_and_shared_manager(self) -> None:
         for bootstrap in (REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh", REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh"):

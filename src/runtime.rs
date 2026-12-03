@@ -5,8 +5,7 @@
 //
 //    Licensed under the Apache License, Version 2.0.
 // =============================================================================
-//! Resolves and runs SHA-locked project-local tool sources or latest main
-//! revisions from a shared cache.
+//! Resolves and runs the latest upstream tool revisions from a shared cache.
 
 use std::env;
 use std::fs;
@@ -47,12 +46,8 @@ const TOOLS: &[Tool] = &[
 ];
 const MANAGER: Tool = Tool::new("rs-infra-tools", "rs-infra-tools", "qubit-infra-tools");
 
-mod local_tool_source;
-use self::local_tool_source::LocalToolSource;
-
-/// Resolves a project-local source when listed in its local dependency table,
-/// otherwise resolves the latest main revision, builds it once in the user
-/// cache, and runs it.
+/// Resolves the latest main revision, builds it once in the user cache, and
+/// runs it.
 ///
 /// When `tool` is `rs-infra-ci`, all supported task tools are prepared and
 /// exposed through `RS_INFRA_BIN_DIR` so the CI orchestrator uses the same
@@ -89,12 +84,7 @@ pub fn run_latest(project: &Path, tool: &str, args: &[String]) -> Result<i32> {
     let mut resolved = Vec::with_capacity(names.len());
     for name in names {
         let selected = find_tool(name)?;
-        let local_source = local_tool_source(project, selected)?;
-        let revision = if let Some(source) = &local_source {
-            source.revision.clone()
-        } else {
-            resolve_main(selected)?
-        };
+        let revision = resolve_main(selected)?;
         let tool_cache = cache
             .join("tools")
             .join(selected.name)
@@ -105,11 +95,8 @@ pub fn run_latest(project: &Path, tool: &str, args: &[String]) -> Result<i32> {
             .join("locks")
             .join(format!("{}-{revision}-{host}-{rustc_release}.lock", selected.name));
         let _lock = CacheLock::acquire(&lock_path)?;
-        let source_dir = match local_source.as_ref() {
-            Some(source) => source.path.clone(),
-            None => cache.join("sources").join(selected.name).join(&revision),
-        };
-        let executable = ensure_built(selected, &revision, &source_dir, &tool_cache, local_source.is_some())?;
+        let source_dir = cache.join("sources").join(selected.name).join(&revision);
+        let executable = ensure_built(selected, &revision, &source_dir, &tool_cache)?;
         resolved.push(ResolvedTool {
             tool: selected,
             revision,
@@ -164,8 +151,8 @@ pub fn run_latest(project: &Path, tool: &str, args: &[String]) -> Result<i32> {
 ///
 /// Returns an error if revision lookup, cache preparation, or tool building
 /// fails.
-pub fn prewarm(project: &Path) -> Result<()> {
-    prepare_tools(project)?;
+pub fn prewarm(_project: &Path) -> Result<()> {
+    prepare_tools()?;
     Ok(())
 }
 
@@ -186,7 +173,7 @@ pub fn prewarm(project: &Path) -> Result<()> {
 /// safe project installation fails. Ordinary [`prewarm`] does not install
 /// files.
 pub fn prewarm_with_style_analyzer(project: &Path) -> Result<()> {
-    let resolved = prepare_tools(project)?;
+    let resolved = prepare_tools()?;
     let style = resolved
         .iter()
         .find(|item| item.tool.name == "rs-infra-style")
@@ -203,23 +190,14 @@ pub fn prewarm_with_style_analyzer(project: &Path) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error for lookup, cache, installation, or snapshot failures.
-///
-/// # Parameters
-///
-/// - `project`: Project whose local dependency table selects tool sources.
-fn prepare_tools(project: &Path) -> Result<Vec<ResolvedTool>> {
+fn prepare_tools() -> Result<Vec<ResolvedTool>> {
     let cache = cache_root()?.join("rs-infra");
     let host = host_target()?;
     let rustc_release = rustc_release()?;
     let _manager_source = manager_source(&cache)?;
     let mut resolved = Vec::with_capacity(TOOLS.len());
     for tool in TOOLS {
-        let local_source = local_tool_source(project, *tool)?;
-        let revision = if let Some(source) = &local_source {
-            source.revision.clone()
-        } else {
-            resolve_main(*tool)?
-        };
+        let revision = resolve_main(*tool)?;
         let tool_cache = cache
             .join("tools")
             .join(tool.name)
@@ -230,11 +208,8 @@ fn prepare_tools(project: &Path) -> Result<Vec<ResolvedTool>> {
             .join("locks")
             .join(format!("{}-{revision}-{host}-{rustc_release}.lock", tool.name));
         let _lock = CacheLock::acquire(&lock_path)?;
-        let source_dir = match local_source.as_ref() {
-            Some(source) => source.path.clone(),
-            None => cache.join("sources").join(tool.name).join(&revision),
-        };
-        let executable = ensure_built(*tool, &revision, &source_dir, &tool_cache, local_source.is_some())?;
+        let source_dir = cache.join("sources").join(tool.name).join(&revision);
+        let executable = ensure_built(*tool, &revision, &source_dir, &tool_cache)?;
         resolved.push(ResolvedTool {
             tool: *tool,
             revision,
@@ -265,174 +240,6 @@ fn manager_source(cache: &Path) -> Result<PathBuf> {
     let _lock = CacheLock::acquire(&lock_path)?;
     checkout_source(MANAGER, &revision, &source)?;
     Ok(source)
-}
-
-/// Uses a project-local source checkout for a tool when its repository appears
-/// in `.infra/ci/local-path-dependencies.tsv`.
-///
-/// # Parameters
-///
-/// - `project`: Project whose local dependency table is read.
-/// - `tool`: Supported tool whose repository identity is matched.
-fn local_tool_source(project: &Path, tool: Tool) -> Result<Option<LocalToolSource>> {
-    let path = project.join(".infra/ci/local-path-dependencies.tsv");
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let text = fs::read_to_string(&path).context(format!("failed to read {}", path.display()))?;
-    let expected_source = tool.source();
-    let mut matching = None;
-    for (line_index, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() != 3 || fields.iter().any(|field| field.trim().is_empty()) {
-            bail!(
-                "{} line {} must contain relative path, repository URL, and revision separated by tabs",
-                path.display(),
-                line_index + 1
-            );
-        }
-        let relative_path = fields[0];
-        let source = fields[1];
-        let revision = fields[2];
-        if source != expected_source {
-            continue;
-        }
-        if matching.is_some() {
-            bail!(
-                "{} contains multiple local source entries for {}",
-                path.display(),
-                tool.name
-            );
-        }
-        if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            bail!(
-                "{} local source revision for {} must be a 40-character Git SHA",
-                path.display(),
-                tool.name
-            );
-        }
-        let relative_path = Path::new(relative_path);
-        if relative_path.is_absolute()
-            || relative_path.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::RootDir | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            bail!(
-                "{} local source path for {} must be relative",
-                path.display(),
-                tool.name
-            );
-        }
-        let source_path = project
-            .join(relative_path)
-            .canonicalize()
-            .context(format!("local source path for {} does not exist", tool.name))?;
-        if !is_git_checkout(&source_path) {
-            bail!(
-                "local source for {} is not a Git checkout root: {}",
-                tool.name,
-                source_path.display()
-            );
-        }
-        let remote = git_text(&source_path, &["remote", "get-url", "origin"])?;
-        if !same_github_repository(&remote, &expected_source) {
-            bail!(
-                "local source for {} has origin {remote}, expected {expected_source}",
-                tool.name
-            );
-        }
-        let actual_revision = git_text(&source_path, &["rev-parse", "HEAD"])?;
-        let expected_revision = revision.to_ascii_lowercase();
-        if actual_revision != expected_revision {
-            bail!(
-                "local source for {} is at {actual_revision}, expected {expected_revision}",
-                tool.name
-            );
-        }
-        let status = git_text(&source_path, &["status", "--porcelain", "--untracked-files=all"])?;
-        if !status.is_empty() {
-            bail!(
-                "local source for {} is dirty at {actual_revision}:\n{status}",
-                tool.name
-            );
-        }
-        matching = Some(LocalToolSource {
-            path: source_path,
-            revision: expected_revision,
-        });
-    }
-    Ok(matching)
-}
-
-/// Compares GitHub repository URLs independently of HTTPS or SSH transport.
-///
-/// # Parameters
-///
-/// - `left`: First supported GitHub repository URL.
-/// - `right`: Second supported GitHub repository URL.
-fn same_github_repository(left: &str, right: &str) -> bool {
-    match (github_repository_path(left), github_repository_path(right)) {
-        (Some(left), Some(right)) => left == right,
-        _ => false,
-    }
-}
-
-/// Returns the owner/repository identity for supported GitHub remote forms.
-///
-/// # Parameters
-///
-/// - `source`: Git remote URL to parse.
-fn github_repository_path(source: &str) -> Option<&str> {
-    let path = source
-        .strip_prefix("https://github.com/")
-        .or_else(|| source.strip_prefix("git@github.com:"))
-        .or_else(|| source.strip_prefix("ssh://git@github.com/"))?;
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let mut components = path.split('/');
-    let owner = components.next()?;
-    let repository = components.next()?;
-    if owner.is_empty() || repository.is_empty() || components.next().is_some() {
-        return None;
-    }
-    Some(path)
-}
-
-/// Runs Git in a repository and returns trimmed UTF-8 stdout.
-///
-/// # Parameters
-///
-/// - `repository`: Git checkout in which to run the command.
-/// - `args`: Arguments passed to Git.
-fn git_text(repository: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repository)
-        .args(args)
-        .output()
-        .context(format!(
-            "failed to run git {} in {}",
-            args.join(" "),
-            repository.display()
-        ))?;
-    if !output.status.success() {
-        bail!(
-            "git {} failed in {}: {}",
-            args.join(" "),
-            repository.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8(output.stdout)
-        .context("Git returned non-UTF-8 output")?
-        .trim()
-        .to_owned())
 }
 
 /// Checks whether `source` is a Git working tree rooted at its directory.
@@ -522,19 +329,14 @@ fn ensure_built(
     revision: &str,
     source_dir: &Path,
     tool_cache: &Path,
-    local_source: bool,
 ) -> Result<PathBuf> {
     let executable = tool_cache.join("bin").join(executable_file_name(tool.name));
     if executable.is_file() {
         return Ok(executable);
     }
-    if !local_source {
-        fs::create_dir_all(source_dir.parent().context("source cache has no parent")?)?;
-    }
+    fs::create_dir_all(source_dir.parent().context("source cache has no parent")?)?;
     fs::create_dir_all(tool_cache)?;
-    if !local_source {
-        checkout_source(tool, revision, source_dir)?;
-    }
+    checkout_source(tool, revision, source_dir)?;
 
     let manifest = source_dir.join("Cargo.toml");
     if !manifest.is_file() {

@@ -97,6 +97,15 @@ validate_existing_checkout() {
 
 while IFS=$'\t' read -r relative_path repository_url revision; do
     [[ -z "$relative_path" || "$relative_path" == \#* ]] && continue
+    case "$(canonical_repository_url "$repository_url")" in
+        github.com/qubit-ltd/rs-infra-tools | github.com/qubit-ltd/rs-infra-ci | \
+        github.com/qubit-ltd/rs-infra-coverage | github.com/qubit-ltd/rs-infra-dependency | \
+        github.com/qubit-ltd/rs-infra-pages | github.com/qubit-ltd/rs-infra-platform | \
+        github.com/qubit-ltd/rs-infra-style | github.com/qubit-ltd/rs-infra-verify)
+            echo "warning: ignoring legacy infrastructure tool entry '$relative_path' in $config; remove this entry to use only project path dependencies in the table" >&2
+            continue
+            ;;
+    esac
     revision=${revision%$'\r'}
     [[ "$relative_path" == ../* && "$relative_path" != *$'\t'* ]] || {
         echo "error: invalid local dependency path '$relative_path'" >&2; exit 1;
