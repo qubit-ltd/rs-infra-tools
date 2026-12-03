@@ -549,11 +549,25 @@ class BootstrapDispatchTests(unittest.TestCase):
             report.write_text("unchanged\n", encoding="utf-8")
             lock = project / "target/infra/coverage-run.lock"
             lock.mkdir(parents=True)
-            blocked_ci = self.run_coverage_entry(project, env, "ci-check")
+            owner = str(os.getpid())
+            (lock / "pid").write_text(f"{owner}\n", encoding="utf-8")
+            transaction = lock / "transaction.active"
+            transaction.mkdir()
+            (transaction / "parent-pid").write_text(f"{owner}\n", encoding="utf-8")
+            cleanup_env = root / "preloaded-cleanup-env"
+            cleanup_env.write_text(
+                'cleanup_build_artifacts() { local status=$?; printf "cleanup:%s\\n" "$status" >> "$CALL_LOG"; return "$status"; }\n',
+                encoding="utf-8",
+            )
+            blocked_ci = self.run_coverage_entry(project, env | {"BASH_ENV": str(cleanup_env)}, "ci-check")
             self.assertNotEqual(blocked_ci.returncode, 0)
             self.assertIn(str(lock), blocked_ci.stderr)
             self.assertEqual(report.read_text(encoding="utf-8"), "unchanged\n")
-            self.assertFalse(call_log.exists())
+            self.assertFalse(call_log.exists(), "a failed lock acquirer must not clean build artifacts")
+            self.assertEqual((lock / "pid").read_text(encoding="utf-8"), f"{owner}\n")
+            self.assertEqual((transaction / "parent-pid").read_text(encoding="utf-8"), f"{owner}\n")
+            self.assertTrue(lock.is_dir())
+            self.assertTrue(transaction.is_dir())
 
     def test_nested_coverage_children_serialize_before_touching_report(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-nested-coverage-siblings-") as temp:

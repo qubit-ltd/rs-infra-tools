@@ -592,6 +592,7 @@ if [[ "$coverage_lock_requested" == true ]]; then
         trap 'coverage_transaction_signal INT 130' INT
         trap 'coverage_transaction_signal HUP 129' HUP
         if ! coverage_acquire_directory "$coverage_lock" parent 2>/dev/null; then
+            coverage_cleanup_needed=false
             echo "error: coverage is already running for this project; lock: $coverage_lock" >&2
             exit 1
         fi
