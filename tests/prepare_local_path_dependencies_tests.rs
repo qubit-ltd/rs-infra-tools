@@ -161,7 +161,11 @@ fn test_real_git_hidden_untracked_files_are_rejected_for_existing_checkout() {
     let script = helper_script();
     for mode in ["prepare", "--check-locked"] {
         let clean = run_real_git_helper(&script, &project, &global_config, mode);
-        assert!(clean.status.success(), "{mode}: {}", String::from_utf8_lossy(&clean.stderr));
+        assert!(
+            clean.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&clean.stderr)
+        );
 
         fs::write(checkout.join("hidden marker.txt"), "keep me\n").unwrap();
         let dirty = run_real_git_helper(&script, &project, &global_config, mode);
@@ -170,7 +174,10 @@ fn test_real_git_hidden_untracked_files_are_rejected_for_existing_checkout() {
         assert!(stderr.contains("dirty"), "{mode}: {stderr}");
         assert!(stderr.contains("hidden marker.txt"), "{mode}: {stderr}");
         assert_eq!(git_output(&checkout, &["rev-parse", "HEAD"]), head);
-        assert_eq!(fs::read_to_string(checkout.join("hidden marker.txt")).unwrap(), "keep me\n");
+        assert_eq!(
+            fs::read_to_string(checkout.join("hidden marker.txt")).unwrap(),
+            "keep me\n"
+        );
         assert_eq!(fs::read_to_string(checkout.join("tracked.txt")).unwrap(), "preserve\n");
         fs::remove_file(checkout.join("hidden marker.txt")).unwrap();
     }
@@ -216,14 +223,21 @@ fn test_real_git_hidden_untracked_file_in_staging_is_not_published() {
         .expect("run staging preparation helper");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "staging accepted hidden untracked file");
-    assert!(stderr.contains("staged dependency '../dependency' is dirty"), "{stderr}");
+    assert!(
+        stderr.contains("staged dependency '../dependency' is dirty"),
+        "{stderr}"
+    );
     assert!(stderr.contains("hidden-staging.txt"), "{stderr}");
     assert!(!directory.path().join("dependency").exists());
     assert_no_staging_artifacts(directory.path(), "dependency");
 
     fs::remove_file(bin.join("git")).unwrap();
     let clean = run_real_git_helper(&helper_script(), &project, &global_config, "prepare");
-    assert!(clean.status.success(), "clean staging: {}", String::from_utf8_lossy(&clean.stderr));
+    assert!(
+        clean.status.success(),
+        "clean staging: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
     assert!(directory.path().join("dependency/tracked.txt").exists());
 }
 
@@ -559,7 +573,11 @@ fn git(directory: &Path, args: &[&str]) {
         .args(args)
         .output()
         .expect("run git fixture command");
-    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn git_output(directory: &Path, args: &[&str]) -> String {
@@ -569,16 +587,15 @@ fn git_output(directory: &Path, args: &[&str]) -> String {
         .args(args)
         .output()
         .expect("run git fixture command");
-    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-fn run_real_git_helper(
-    script: &Path,
-    project: &Path,
-    global_config: &Path,
-    mode: &str,
-) -> std::process::Output {
+fn run_real_git_helper(script: &Path, project: &Path, global_config: &Path, mode: &str) -> std::process::Output {
     let mut command = Command::new("bash");
     command
         .arg(script)
