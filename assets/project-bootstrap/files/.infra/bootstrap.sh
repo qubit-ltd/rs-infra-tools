@@ -320,6 +320,9 @@ coverage_child_owned=false
 coverage_child_backup_dir=
 coverage_child_backup=
 coverage_parent_owner=
+coverage_transaction_dir=
+coverage_transaction_id=
+coverage_child_lock=
 if [[ "$coverage_check_project_files" == true ]]; then
     [[ -x "$coverage_hook" ]] || {
         echo "error: --check-project-files requires executable project hook $coverage_hook" >&2
@@ -335,7 +338,7 @@ fi
 
 coverage_finish_report_backup() {
     local backup_path=$1 lock_path=$2
-    [[ -f "$backup_path" ]] || return 0
+    [[ -f "$backup_path" || -L "$backup_path" ]] || return 0
     if [[ ! -e "$coverage_report" && ! -L "$coverage_report" ]]; then
         mv -- "$backup_path" "$coverage_report" || {
             echo "error: unable to restore prior coverage report; backup: $backup_path; lock: $lock_path" >&2
@@ -353,12 +356,13 @@ coverage_transaction_finish() {
     local task_status=$? cleanup_status=0
     trap - EXIT TERM INT HUP
     if [[ "$coverage_lock_owned" == true ]]; then
-        if ! mkdir "$coverage_lock/child-run.lock" 2>/dev/null; then
-            echo "error: unable to close nested coverage admission; preserving coverage lock at $coverage_lock and report backup at ${coverage_backup:-<none>}" >&2
+        if [[ -z "$coverage_transaction_dir" || ! -d "$coverage_transaction_dir" ]] ||
+            ! mkdir "$coverage_transaction_dir/child-run.lock" 2>/dev/null; then
+            echo "error: unable to close nested coverage admission; preserving coverage lock at $coverage_lock, child slot at ${coverage_transaction_dir:-$coverage_lock}/child-run.lock, and report backup at ${coverage_backup:-<none>}" >&2
             exit 1
         fi
-        printf '%s\n' "$$" > "$coverage_lock/child-run.lock/pid" || {
-            echo "error: unable to record coverage admission lock owner; preserving coverage lock at $coverage_lock" >&2
+        printf '%s\n' "$$" > "$coverage_transaction_dir/child-run.lock/pid" || {
+            echo "error: unable to record coverage admission lock owner; preserving coverage lock at $coverage_lock and child slot at $coverage_transaction_dir/child-run.lock" >&2
             exit 1
         }
     fi
@@ -373,7 +377,7 @@ coverage_transaction_finish() {
         fi
     fi
     if [[ "$coverage_child_owned" == true ]]; then
-        if ! coverage_finish_report_backup "$coverage_child_backup" "$coverage_lock/child-run.lock"; then
+        if ! coverage_finish_report_backup "$coverage_child_backup" "$coverage_child_lock"; then
             task_status=1
             coverage_preserve_lock=true
         fi
@@ -381,14 +385,14 @@ coverage_transaction_finish() {
             rmdir "$coverage_child_backup_dir" || { task_status=1; coverage_preserve_lock=true; }
         fi
         if [[ "$coverage_preserve_lock" == false ]]; then
-            rm -f -- "$coverage_lock/child-run.lock/pid" "$coverage_lock/child-run.lock/backup-path" || {
+            rm -f -- "$coverage_child_lock/pid" "$coverage_child_lock/backup-path" || {
                 task_status=1
                 coverage_preserve_lock=true
             }
         fi
         if [[ "$coverage_preserve_lock" == false ]]; then
-            rmdir "$coverage_lock/child-run.lock" || {
-                echo "error: unable to release nested coverage lock; lock: $coverage_lock/child-run.lock" >&2
+            rmdir "$coverage_child_lock" || {
+                echo "error: unable to release nested coverage lock; lock: $coverage_child_lock" >&2
                 task_status=1
             }
         fi
@@ -422,24 +426,43 @@ coverage_transaction_signal() {
     local signal_name=$1 exit_status=$2
     trap - EXIT TERM INT HUP
     trap '' TERM INT HUP
-    echo "error: bootstrap received $signal_name; preserving coverage lock at $coverage_lock and report backup at ${coverage_backup:-<none>}. Confirm this bootstrap and its report-writing child processes have stopped before removing the lock directory and retrying." >&2
+    if [[ "$coverage_child_owned" == true ]]; then
+        echo "error: bootstrap received $signal_name; preserving nested coverage lock at $coverage_child_lock, parent lock at $coverage_lock, child report backup at ${coverage_child_backup:-<none>}, and parent report backup at ${coverage_backup:-<none>}. Confirm this bootstrap and its report-writing child processes have stopped before recovering the marked backups and removing the lock directory." >&2
+    else
+        echo "error: bootstrap received $signal_name; preserving coverage lock at $coverage_lock, child slot at ${coverage_transaction_dir:-$coverage_lock}/child-run.lock, and report backup at ${coverage_backup:-<none>}. Confirm this bootstrap and its report-writing child processes have stopped before recovering the marked backup and removing the lock directory." >&2
+    fi
     exit "$exit_status"
 }
 
 if [[ "$coverage_lock_requested" == true ]]; then
     inherited_owner=${RS_INFRA_COVERAGE_LOCK_OWNER_PID:-}
-    if [[ -n "$inherited_owner" && -d "$coverage_lock" && -f "$coverage_lock/pid" ]] &&
+    inherited_transaction_id=${RS_INFRA_COVERAGE_TRANSACTION_ID:-}
+    if [[ -n "$inherited_owner" && "$inherited_transaction_id" =~ ^transaction\.[A-Za-z0-9]+$ &&
+        -d "$coverage_lock" && -f "$coverage_lock/pid" ]] &&
         [[ "$(cat "$coverage_lock/pid" 2>/dev/null || true)" == "$inherited_owner" ]]; then
         if [[ "$entrypoint" == ".infra/bin/coverage.sh" ]]; then
             coverage_parent_owner=$inherited_owner
-            coverage_child_lock="$coverage_lock/child-run.lock"
+            coverage_transaction_id=$inherited_transaction_id
+            coverage_transaction_dir="$coverage_lock/$coverage_transaction_id"
+            coverage_child_lock="$coverage_transaction_dir/child-run.lock"
+            if [[ ! -d "$coverage_transaction_dir" || ! -f "$coverage_transaction_dir/parent-pid" ]] ||
+                [[ "$(cat "$coverage_transaction_dir/parent-pid" 2>/dev/null || true)" != "$coverage_parent_owner" ]]; then
+                echo "error: nested coverage parent transaction is no longer active; lock: $coverage_lock; transaction: $coverage_transaction_dir" >&2
+                exit 1
+            fi
             if ! mkdir "$coverage_child_lock" 2>/dev/null; then
                 echo "error: nested coverage is already running or parent is closing; lock: $coverage_child_lock" >&2
                 exit 1
             fi
             coverage_child_owned=true
+            trap coverage_transaction_finish EXIT
+            trap 'coverage_transaction_signal TERM 143' TERM
+            trap 'coverage_transaction_signal INT 130' INT
+            trap 'coverage_transaction_signal HUP 129' HUP
             if ! printf '%s\n' "$$" > "$coverage_child_lock/pid"; then
                 echo "error: unable to write nested coverage lock owner; lock: $coverage_child_lock" >&2
+                rm -rf -- "$coverage_child_lock"
+                coverage_child_owned=false
                 exit 1
             fi
             if [[ ! -d "$coverage_lock" || ! -f "$coverage_lock/pid" ]] ||
@@ -447,10 +470,6 @@ if [[ "$coverage_lock_requested" == true ]]; then
                 echo "error: parent coverage owner changed while acquiring nested lock; lock: $coverage_lock; child lock: $coverage_child_lock" >&2
                 exit 1
             fi
-            trap coverage_transaction_finish EXIT
-            trap 'coverage_transaction_signal TERM 143' TERM
-            trap 'coverage_transaction_signal INT 130' INT
-            trap 'coverage_transaction_signal HUP 129' HUP
             if [[ -f "$coverage_report" || -L "$coverage_report" ]]; then
                 coverage_child_backup_dir=$(mktemp -d "$project_root/.coverage-run.XXXXXX") || {
                     echo "error: unable to create same-filesystem nested coverage backup directory under $project_root" >&2
@@ -473,14 +492,24 @@ if [[ "$coverage_lock_requested" == true ]]; then
         coverage_lock_owned=true
         if ! printf '%s\n' "$$" > "$coverage_lock/pid"; then
             echo "error: unable to write coverage lock owner; lock: $coverage_lock" >&2
-            rmdir "$coverage_lock" 2>/dev/null || true
+            rm -rf -- "$coverage_lock"
             exit 1
         fi
         trap coverage_transaction_finish EXIT
         trap 'coverage_transaction_signal TERM 143' TERM
         trap 'coverage_transaction_signal INT 130' INT
         trap 'coverage_transaction_signal HUP 129' HUP
+        coverage_transaction_dir=$(mktemp -d "$coverage_lock/transaction.XXXXXX") || {
+            echo "error: unable to create coverage transaction directory; lock: $coverage_lock" >&2
+            exit 1
+        }
+        coverage_transaction_id=${coverage_transaction_dir##*/}
+        if ! printf '%s\n' "$$" > "$coverage_transaction_dir/parent-pid"; then
+            echo "error: unable to record coverage transaction owner; transaction: $coverage_transaction_dir; lock: $coverage_lock" >&2
+            exit 1
+        fi
         export RS_INFRA_COVERAGE_LOCK_OWNER_PID=$$
+        export RS_INFRA_COVERAGE_TRANSACTION_ID=$coverage_transaction_id
         if [[ -f "$coverage_report" || -L "$coverage_report" ]]; then
             coverage_backup_dir=$(mktemp -d "$project_root/.coverage-run.XXXXXX") || {
                 echo "error: unable to create same-filesystem coverage report backup directory under $project_root" >&2

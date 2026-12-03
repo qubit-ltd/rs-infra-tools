@@ -164,7 +164,10 @@ class BootstrapDispatchTests(unittest.TestCase):
             'printf "report:%s\\n" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
             'if [[ "${REPORT_FAIL:-0}" != 0 ]]; then exit "$REPORT_FAIL"; fi\n'
             'if [[ "${REPORT_SKIP:-0}" == 1 ]]; then exit 0; fi\n'
-            'if [[ "${REPORT_PRESERVE_MANAGER_REPORT:-0}" != 1 || ! -f "$RS_INFRA_PROJECT_ROOT/coverage.json" ]]; then printf "fresh-report\\n" > "$RS_INFRA_PROJECT_ROOT/coverage.json"; fi\n', encoding="utf-8"
+            'if [[ "${REPORT_PRESERVE_MANAGER_REPORT:-0}" != 1 || ! -e "$RS_INFRA_PROJECT_ROOT/coverage.json" ]]; then '
+            'if [[ -n "${REPORT_AS_SYMLINK_ONCE:-}" && ! -e "$RS_INFRA_PROJECT_ROOT/.coverage-link-created" ]]; then '
+            'ln -s "$REPORT_AS_SYMLINK_ONCE" "$RS_INFRA_PROJECT_ROOT/coverage.json"; touch "$RS_INFRA_PROJECT_ROOT/.coverage-link-created"; '
+            'else printf "fresh-report\\n" > "$RS_INFRA_PROJECT_ROOT/coverage.json"; fi; fi\n', encoding="utf-8"
         )
         cleanup = shared / ".infra/lib/cleanup-build-artifacts.sh"
         cleanup.write_text(
@@ -203,7 +206,9 @@ class BootstrapDispatchTests(unittest.TestCase):
             '  env REPORT_PRESERVE_MANAGER_REPORT=1 bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --label B\n'
             'fi\n'
             'if [[ "${RUN_NESTED_COVERAGE:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
-            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --check-project-files --nested\n'
+            '  if [[ -n "${NESTED_SEED_SYMLINK:-}" ]]; then ln -s "$NESTED_SEED_SYMLINK" "$RS_INFRA_PROJECT_ROOT/coverage.json"; touch "$RS_INFRA_PROJECT_ROOT/.coverage-link-created"; fi\n'
+            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --check-project-files --nested; nested_status=$?\n'
+            '  [[ "${NESTED_EXIT_STATUS_PROPAGATE:-0}" != 1 ]] || exit "$nested_status"\n'
             'fi\n'
             'if [[ "${RUN_NESTED_NO_REPORT:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
             '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --first\n'
@@ -289,6 +294,111 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
             self.assertFalse((project / "target/infra/coverage-run.lock").exists())
 
+    def test_top_level_coverage_recovers_symlink_directory_entries(self) -> None:
+        for link_kind, target_name, target_exists in (
+            ("valid", "report-data.json", True),
+            ("dangling", "missing-report.json", False),
+        ):
+            for new_report in (False, True):
+                with self.subTest(link_kind=link_kind, new_report=new_report), tempfile.TemporaryDirectory(
+                    prefix="bootstrap-coverage-symlink-"
+                ) as temp:
+                    root = Path(temp)
+                    project, env, _ = self.make_coverage_fixture(root)
+                    report = project / "coverage.json"
+                    target = project / target_name
+                    if target_exists:
+                        target.write_text("target-bytes\n", encoding="utf-8")
+                    report.symlink_to(target_name)
+                    run_env = env | ({"REPORT_SKIP": "1"} if not new_report else {})
+                    result = self.run_coverage_entry(project, run_env, "coverage")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    if new_report:
+                        self.assertFalse(report.is_symlink())
+                        self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
+                    else:
+                        self.assertTrue(report.is_symlink())
+                        self.assertEqual(os.readlink(report), target_name)
+                        self.assertEqual(target.exists(), target_exists)
+                        if target_exists:
+                            self.assertEqual(target.read_text(encoding="utf-8"), "target-bytes\n")
+                    self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+                    self.assertEqual(list(project.glob(".coverage-run.*")), [])
+
+    def test_top_level_coverage_preserves_failure_status_when_restoring_symlink(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-symlink-failure-") as temp:
+            root = Path(temp)
+            project, env, _ = self.make_coverage_fixture(root)
+            report = project / "coverage.json"
+            target = project / "target-data.json"
+            target.write_text("preserve\n", encoding="utf-8")
+            report.symlink_to(target.name)
+            result = self.run_coverage_entry(project, env | {"REPORT_FAIL": "23"}, "coverage")
+            self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+            self.assertTrue(report.is_symlink())
+            self.assertEqual(os.readlink(report), target.name)
+            self.assertEqual(target.read_text(encoding="utf-8"), "preserve\n")
+            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+
+    def test_nested_coverage_recovers_symlink_directory_entries(self) -> None:
+        for link_kind, target_name, target_exists in (
+            ("valid", "nested-data.json", True),
+            ("dangling", "nested-missing.json", False),
+        ):
+            for new_report in (False, True):
+                with self.subTest(link_kind=link_kind, new_report=new_report), tempfile.TemporaryDirectory(
+                    prefix="bootstrap-nested-coverage-symlink-"
+                ) as temp:
+                    root = Path(temp)
+                    project, env, _ = self.make_coverage_fixture(root)
+                    target = project / target_name
+                    if target_exists:
+                        target.write_text("nested-target\n", encoding="utf-8")
+                    report = project / "coverage.json"
+                    nested_env = env | {"RUN_NESTED_COVERAGE": "1", "NESTED_SEED_SYMLINK": target_name}
+                    if not new_report:
+                        nested_env["REPORT_SKIP"] = "1"
+                    result = self.run_coverage_entry(project, nested_env, "ci-check", "--dry-run")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    if new_report:
+                        self.assertFalse(report.is_symlink())
+                        self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
+                    else:
+                        self.assertTrue(report.is_symlink())
+                        self.assertEqual(os.readlink(report), target_name)
+                        self.assertEqual(target.exists(), target_exists)
+                        if target_exists:
+                            self.assertEqual(target.read_text(encoding="utf-8"), "nested-target\n")
+                    self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+                    self.assertEqual(list(project.glob(".coverage-run.*")), [])
+
+    def test_nested_coverage_preserves_failure_status_while_restoring_symlinks(self) -> None:
+        for target_name, target_exists in (("nested-failure-target.json", True), ("nested-failure-missing.json", False)):
+            with self.subTest(target_name=target_name), tempfile.TemporaryDirectory(
+                prefix="bootstrap-nested-coverage-symlink-failure-"
+            ) as temp:
+                root = Path(temp)
+                project, env, _ = self.make_coverage_fixture(root)
+                target = project / target_name
+                if target_exists:
+                    target.write_text("nested-preserve\n", encoding="utf-8")
+                nested_env = env | {
+                    "RUN_NESTED_COVERAGE": "1",
+                    "NESTED_SEED_SYMLINK": target_name,
+                    "NESTED_EXIT_STATUS_PROPAGATE": "1",
+                    "REPORT_FAIL": "23",
+                }
+                result = self.run_coverage_entry(project, nested_env, "ci-check", "--dry-run")
+                self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+                report = project / "coverage.json"
+                self.assertTrue(report.is_symlink())
+                self.assertEqual(os.readlink(report), target_name)
+                self.assertEqual(target.exists(), target_exists)
+                if target_exists:
+                    self.assertEqual(target.read_text(encoding="utf-8"), "nested-preserve\n")
+                self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+                self.assertEqual(list(project.glob(".coverage-run.*")), [])
+
     def test_coverage_without_project_hook_still_collects_and_hook_option_requires_executable_hook(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-no-hook-") as temp:
             root = Path(temp)
@@ -360,17 +470,22 @@ class BootstrapDispatchTests(unittest.TestCase):
                 lock = project / "target/infra/coverage-run.lock"
                 owner = (lock / "pid").read_text(encoding="utf-8").strip()
                 self.assertEqual(owner, str(parent.pid))
-                self.assertTrue((lock / "child-run.lock").is_dir())
+                transaction_dir = next(lock.glob("transaction.*"))
+                child_lock = transaction_dir / "child-run.lock"
+                self.assertTrue(child_lock.is_dir())
                 competing = subprocess.run(
                     ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh", "--label", "B"],
-                    env=child_env | {"RS_INFRA_COVERAGE_LOCK_OWNER_PID": owner},
+                    env=child_env | {
+                        "RS_INFRA_COVERAGE_LOCK_OWNER_PID": owner,
+                        "RS_INFRA_COVERAGE_TRANSACTION_ID": transaction_dir.name,
+                    },
                     capture_output=True, text=True, timeout=5,
                 )
                 self.assertNotEqual(competing.returncode, 0)
-                self.assertIn(str(lock / "child-run.lock"), competing.stderr)
+                self.assertIn(str(child_lock), competing.stderr)
                 self.assertEqual(report.read_text(encoding="utf-8"), "child-A\n")
                 self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), owner)
-                self.assertTrue((lock / "child-run.lock").is_dir())
+                self.assertTrue(child_lock.is_dir())
                 release.touch()
                 stdout, stderr = parent.communicate(timeout=10)
                 self.assertEqual(parent.returncode, 0, stdout + stderr + call_log.read_text(encoding="utf-8"))
@@ -378,6 +493,183 @@ class BootstrapDispatchTests(unittest.TestCase):
                 self.assertFalse(lock.exists())
                 calls = call_log.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(sum(line.startswith("report:") for line in calls), 2)
+            finally:
+                release.touch()
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
+
+    def test_stale_child_cannot_join_replacement_parent_transaction(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-parent-handoff-") as temp:
+            root = Path(temp)
+            project, env, _ = self.make_coverage_fixture(root)
+            lock = project / "target/infra/coverage-run.lock"
+            parent_a_marker = root / "parent-a-entered"
+            parent_a_release = root / "parent-a-release"
+            parent_a_env = env | {"BLOCK_MARKER": str(parent_a_marker), "BLOCK_RELEASE": str(parent_a_release)}
+            parent_a = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                env=parent_a_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            child_marker = root / "stale-child-at-admission"
+            child_release = root / "release-stale-child"
+            parent_b_marker = root / "parent-b-entered"
+            parent_b_release = root / "parent-b-release"
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline and not parent_a_marker.exists():
+                    if parent_a.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(parent_a_marker.exists(), "parent A did not enter its collector")
+                old_transaction = next(lock.glob("transaction.*"))
+                old_owner = (lock / "pid").read_text(encoding="utf-8").strip()
+
+                mkdir_wrapper_dir = root / "stale-child-bin"
+                mkdir_wrapper_dir.mkdir()
+                real_mkdir = shutil.which("mkdir")
+                assert real_mkdir is not None
+                mkdir_wrapper = mkdir_wrapper_dir / "mkdir"
+                mkdir_wrapper.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'target="${@: -1}"\n'
+                    'if [[ "$target" == */child-run.lock && -n "${STALE_CHILD_MARKER:-}" ]]; then '
+                    'touch "$STALE_CHILD_MARKER"; while [[ ! -e "$STALE_CHILD_RELEASE" ]]; do sleep 0.02; done; fi\n'
+                    'exec "$REAL_MKDIR" "$@"\n', encoding="utf-8"
+                )
+                mkdir_wrapper.chmod(0o755)
+                stale_env = env | {
+                    "PATH": f"{mkdir_wrapper_dir}{os.pathsep}{env['PATH']}",
+                    "REAL_MKDIR": real_mkdir,
+                    "STALE_CHILD_MARKER": str(child_marker),
+                    "STALE_CHILD_RELEASE": str(child_release),
+                    "RS_INFRA_COVERAGE_LOCK_OWNER_PID": old_owner,
+                    "RS_INFRA_COVERAGE_TRANSACTION_ID": old_transaction.name,
+                }
+                stale_child = subprocess.Popen(
+                    ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                    env=stale_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                deadline = time.time() + 5
+                while time.time() < deadline and not child_marker.exists():
+                    if stale_child.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(child_marker.exists(), "stale child did not stop at the admission barrier")
+
+                parent_a_release.touch()
+                a_stdout, a_stderr = parent_a.communicate(timeout=10)
+                self.assertEqual(parent_a.returncode, 0, a_stdout + a_stderr)
+                self.assertFalse(lock.exists())
+
+                parent_b_env = env | {"BLOCK_MARKER": str(parent_b_marker), "BLOCK_RELEASE": str(parent_b_release)}
+                parent_b = subprocess.Popen(
+                    ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                    env=parent_b_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                deadline = time.time() + 5
+                while time.time() < deadline and not parent_b_marker.exists():
+                    if parent_b.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(parent_b_marker.exists(), "parent B did not acquire its collector")
+                b_transaction = next(lock.glob("transaction.*"))
+                b_owner = (lock / "pid").read_text(encoding="utf-8").strip()
+                b_backup = Path((lock / "backup-path").read_text(encoding="utf-8").strip())
+                backup_before = b_backup.read_bytes()
+
+                child_release.touch()
+                stale_stdout, stale_stderr = stale_child.communicate(timeout=10)
+                self.assertNotEqual(stale_child.returncode, 0, stale_stdout + stale_stderr)
+                self.assertIn(str(old_transaction / "child-run.lock"), stale_stderr)
+                self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), b_owner)
+                self.assertTrue(b_transaction.is_dir())
+                self.assertFalse((b_transaction / "child-run.lock").exists())
+                self.assertEqual(b_backup.read_bytes(), backup_before)
+
+                parent_b_release.touch()
+                b_stdout, b_stderr = parent_b.communicate(timeout=10)
+                self.assertEqual(parent_b.returncode, 0, b_stdout + b_stderr)
+                self.assertEqual((project / "coverage.json").read_text(encoding="utf-8"), "fresh-report\n")
+                self.assertFalse(lock.exists())
+                retry = self.run_coverage_entry(project, env, "coverage")
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertFalse(lock.exists())
+            finally:
+                parent_a_release.touch()
+                child_release.touch()
+                if parent_a.poll() is None:
+                    parent_a.kill()
+                    parent_a.wait(timeout=5)
+                if "stale_child" in locals() and stale_child.poll() is None:
+                    stale_child.kill()
+                    stale_child.wait(timeout=5)
+                if "parent_b" in locals() and parent_b.poll() is None:
+                    parent_b_release.touch()
+                    parent_b.kill()
+                    parent_b.wait(timeout=5)
+
+    def test_coverage_pid_metadata_write_failures_remove_early_locks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-pid-write-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root)
+            wrapper_dir = root / "bin"
+            wrapper_dir.mkdir()
+            real_mkdir = shutil.which("mkdir")
+            assert real_mkdir is not None
+            wrapper = wrapper_dir / "mkdir"
+            wrapper.write_text(
+                "#!/usr/bin/env bash\n"
+                'target="${@: -1}"\n'
+                '"$REAL_MKDIR" "$@" || exit $?\n'
+                'case "$target" in\n'
+                '  */coverage-run.lock) [[ "${FAIL_PID_LEVEL:-}" != parent ]] || "$REAL_MKDIR" "$target/pid" ;;\n'
+                '  */child-run.lock) [[ "${FAIL_PID_LEVEL:-}" != child ]] || "$REAL_MKDIR" "$target/pid" ;;\n'
+                'esac\n', encoding="utf-8"
+            )
+            wrapper.chmod(0o755)
+            failing_env = env | {"PATH": f"{wrapper_dir}{os.pathsep}{env['PATH']}", "REAL_MKDIR": real_mkdir}
+
+            parent_failure = self.run_coverage_entry(project, failing_env | {"FAIL_PID_LEVEL": "parent"}, "coverage")
+            lock = project / "target/infra/coverage-run.lock"
+            self.assertNotEqual(parent_failure.returncode, 0)
+            self.assertIn("unable to write coverage lock owner", parent_failure.stderr)
+            self.assertFalse(lock.exists(), parent_failure.stderr)
+            self.assertFalse(call_log.exists())
+
+            marker = root / "parent-entered"
+            release = root / "parent-release"
+            parent = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                env=env | {"BLOCK_MARKER": str(marker), "BLOCK_RELEASE": str(release)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline and not marker.exists():
+                    if parent.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists(), "parent collector did not start")
+                owner = (lock / "pid").read_text(encoding="utf-8").strip()
+                transaction_id = next(lock.glob("transaction.*")).name
+                child_failure = self.run_coverage_entry(
+                    project,
+                    failing_env | {
+                        "FAIL_PID_LEVEL": "child",
+                        "RS_INFRA_COVERAGE_LOCK_OWNER_PID": owner,
+                        "RS_INFRA_COVERAGE_TRANSACTION_ID": transaction_id,
+                    },
+                    "coverage",
+                )
+                self.assertNotEqual(child_failure.returncode, 0)
+                self.assertIn("unable to write nested coverage lock owner", child_failure.stderr)
+                self.assertFalse((lock / transaction_id / "child-run.lock").exists(), child_failure.stderr)
+                self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), owner)
+                release.touch()
+                stdout, stderr = parent.communicate(timeout=10)
+                self.assertEqual(parent.returncode, 0, stdout + stderr)
+                self.assertFalse(lock.exists())
             finally:
                 release.touch()
                 if parent.poll() is None:
@@ -425,7 +717,8 @@ class BootstrapDispatchTests(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertTrue(marker.exists(), "nested report writer did not reach its barrier")
                 lock = project / "target/infra/coverage-run.lock"
-                child_lock = lock / "child-run.lock"
+                transaction_dir = next(lock.glob("transaction.*"))
+                child_lock = transaction_dir / "child-run.lock"
                 child_pid = int((child_lock / "pid").read_text(encoding="utf-8"))
                 child_backup = Path((child_lock / "backup-path").read_text(encoding="utf-8").strip())
                 writer_pid = int(writer_pid_file.read_text(encoding="utf-8"))
@@ -453,6 +746,10 @@ class BootstrapDispatchTests(unittest.TestCase):
 
                 parent_backup = Path((lock / "backup-path").read_text(encoding="utf-8").strip())
                 self.assertEqual(parent_backup.read_text(encoding="utf-8"), "parent-report\n")
+                self.assertIn(str(child_lock), stderr)
+                self.assertIn(str(child_backup), stderr)
+                self.assertIn(str(parent_backup), stderr)
+                self.assertIn(str(transaction_dir / "child-run.lock"), stderr)
                 os.replace(child_backup, report)
                 child_backup.parent.rmdir()
                 parent_backup.unlink()
@@ -517,6 +814,9 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertEqual(backup.parent.parent, project)
             self.assertFalse(report.exists())
             self.assertIn("preserving coverage lock", stderr)
+            self.assertIn(str(lock), stderr)
+            self.assertIn(str(backup), stderr)
+            self.assertIn(str(next(lock.glob("transaction.*")) / "child-run.lock"), stderr)
 
     def test_pinned_manager_prepares_four_repositories_cold_and_warm(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-pin-") as temp:
