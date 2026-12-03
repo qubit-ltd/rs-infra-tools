@@ -406,6 +406,97 @@ class BootstrapDispatchTests(unittest.TestCase):
                     else:
                         self.assertIn("report:", calls)
 
+    def test_mktemp_allocation_handoff_survives_process_group_term(self) -> None:
+        for entrypoint, allocation in (
+            ("coverage", "transaction"),
+            ("ci-check", "transaction"),
+            ("coverage", "parent-backup"),
+            ("ci-check", "parent-backup"),
+            ("ci-check", "child-backup"),
+        ):
+            with self.subTest(entrypoint=entrypoint, allocation=allocation), tempfile.TemporaryDirectory(
+                prefix="bootstrap-mktemp-handoff-"
+            ) as temp:
+                root = Path(temp)
+                project, env, call_log = self.make_coverage_fixture(root)
+                report = project / "coverage.json"
+                report.write_text("old-report\n", encoding="utf-8")
+                wrapper_dir = root / "wrapper"
+                wrapper_dir.mkdir()
+                ready, release = root / "ready", root / "release"
+                wrapper = wrapper_dir / "mktemp"
+                real_mktemp = shutil.which("mktemp")
+                assert real_mktemp is not None
+                wrapper.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'template="${@: -1}"\n'
+                    'case "$template" in\n'
+                    '  */transaction.XXXXXX) kind=transaction ;;\n'
+                    '  */.coverage-run.XXXXXX) kind=parent-backup ;;\n'
+                    '  *) kind=other ;;\n'
+                    'esac\n'
+                    'if [[ "$MK_TEMP_BARRIER_KIND" == child-backup && "$kind" == parent-backup ]]; then\n'
+                    '  if [[ ! -e "$MK_CHILD_BARRIER_SEEN" ]]; then path=$("$REAL_MKTEMP" "$@") || exit $?; touch "$MK_CHILD_BARRIER_SEEN"; printf "%s\\n" "$path"; exit 0; fi\n'
+                    '  kind=child-backup\n'
+                    'fi\n'
+                    'if [[ "$kind" == "$MK_TEMP_BARRIER_KIND" ]]; then\n'
+                    '  path=$("$REAL_MKTEMP" "$@") || exit $?\n'
+                    '  touch "$MK_TEMP_READY"\n'
+                    '  while [[ ! -e "$MK_TEMP_RELEASE" ]]; do sleep 0.02; done\n'
+                    '  printf "%s\\n" "$path"\n'
+                    'else exec "$REAL_MKTEMP" "$@"; fi\n', encoding="utf-8"
+                )
+                wrapper.chmod(0o755)
+                run_env = env | {
+                    "PATH": f"{wrapper_dir}{os.pathsep}{env['PATH']}",
+                    "REAL_MKTEMP": real_mktemp,
+                    "MK_TEMP_READY": str(ready),
+                    "MK_TEMP_RELEASE": str(release),
+                    "MK_TEMP_BARRIER_KIND": "child-backup" if allocation == "child-backup" else allocation,
+                }
+                if allocation == "child-backup":
+                    run_env["RUN_NESTED_COVERAGE"] = "1"
+                    run_env["NESTED_SEED_SYMLINK"] = "nested-missing-report.json"
+                    # Child backup is the second report allocation in the run.
+                    marker = root / "seen-parent-backup"
+                    run_env["MK_CHILD_BARRIER_SEEN"] = str(marker)
+                if allocation in {"parent-backup", "child-backup"}:
+                    run_env["RUN_NESTED_COVERAGE"] = "1" if allocation == "child-backup" else run_env.get("RUN_NESTED_COVERAGE", "0")
+                command = ["bash", str(project / ".infra/bootstrap.sh"), f".infra/bin/{entrypoint}.sh"]
+                process = subprocess.Popen(command, env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True, start_new_session=True)
+                try:
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline and not ready.exists() and process.poll() is None:
+                        time.sleep(0.02)
+                    self.assertTrue(ready.exists(), "mktemp wrapper did not reach post-creation barrier")
+                    os.killpg(process.pid, signal_module.SIGTERM)
+                    release.touch()
+                    stdout, stderr = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 143, stdout + stderr)
+                finally:
+                    release.touch()
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal_module.SIGKILL)
+                        process.wait(timeout=5)
+                lock = project / "target/infra/coverage-run.lock"
+                if not report.exists() and (lock / "backup-path").is_file():
+                    recoverable_backup = Path((lock / "backup-path").read_text(encoding="utf-8").strip())
+                    self.assertTrue(recoverable_backup.is_file())
+                    os.replace(recoverable_backup, report)
+                    recoverable_backup.parent.rmdir()
+                self.assertEqual(report.read_text(encoding="utf-8"), "old-report\n")
+                self.assertEqual(list(project.glob(".coverage-run.*")), [])
+                if allocation == "transaction":
+                    self.assertFalse(lock.exists(), stderr)
+                    self.assertFalse(call_log.exists())
+                else:
+                    self.assertTrue(lock.is_dir())
+                    self.assertEqual(call_log.exists(), allocation == "child-backup")
+                    shutil.rmtree(lock)
+                retry = self.run_coverage_entry(project, env, entrypoint)
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+
     def test_top_level_coverage_recovers_symlink_directory_entries(self) -> None:
         for link_kind, target_name, target_exists in (
             ("valid", "report-data.json", True),

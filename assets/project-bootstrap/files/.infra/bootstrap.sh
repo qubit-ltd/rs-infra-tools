@@ -493,6 +493,36 @@ coverage_transaction_signal() {
         echo "error: bootstrap received $signal_name before publishing nested coverage lock; rolling back owned child slot at $coverage_child_lock." >&2
         exit "$exit_status"
     fi
+    # An allocated backup directory is registered before a pending signal is
+    # consumed. If the report has not moved, remove only that exact empty dir.
+    if [[ -n "$coverage_child_backup_dir" && -d "$coverage_child_backup_dir" &&
+        ( -e "$coverage_report" || -L "$coverage_report" ) &&
+        ! -e "$coverage_child_backup_dir/coverage.json.before" &&
+        ! -L "$coverage_child_backup_dir/coverage.json.before" ]]; then
+        if ! rmdir "$coverage_child_backup_dir"; then
+            echo "error: unable to remove empty nested coverage backup directory; residual path: $coverage_child_backup_dir" >&2
+        else
+            if [[ -f "$coverage_child_lock/backup-path" ]] &&
+                [[ "$(cat "$coverage_child_lock/backup-path" 2>/dev/null || true)" == "$coverage_child_backup" ]]; then
+                rm -f -- "$coverage_child_lock/backup-path"
+            fi
+            coverage_child_backup_dir=
+        fi
+    fi
+    if [[ -n "$coverage_backup_dir" && -d "$coverage_backup_dir" &&
+        ( -e "$coverage_report" || -L "$coverage_report" ) &&
+        ! -e "$coverage_backup_dir/coverage.json.before" &&
+        ! -L "$coverage_backup_dir/coverage.json.before" ]]; then
+        if ! rmdir "$coverage_backup_dir"; then
+            echo "error: unable to remove empty coverage backup directory; residual path: $coverage_backup_dir" >&2
+        else
+            if [[ -f "$coverage_lock/backup-path" ]] &&
+                [[ "$(cat "$coverage_lock/backup-path" 2>/dev/null || true)" == "$coverage_backup" ]]; then
+                rm -f -- "$coverage_lock/backup-path"
+            fi
+            coverage_backup_dir=
+        fi
+    fi
     trap - TERM INT HUP
     trap '' TERM INT HUP
     if [[ "$coverage_child_owned" == true ]]; then
@@ -517,6 +547,22 @@ coverage_finish_pending_signal() {
         coverage_pending_signal=
         coverage_transaction_signal "$signal_name" "$exit_status"
     fi
+}
+
+# mktemp creates the directory before it prints the path. Keep the signal
+# handler in this shell, and defer it until both the path and status are known.
+coverage_allocate_directory() {
+    local template=$1 output_name=$2 allocation_output allocation_status
+    coverage_acquiring=true
+    if allocation_output=$( ( trap '' TERM INT HUP; exec mktemp -d "$template" ) ); then
+        allocation_status=0
+    else
+        allocation_status=$?
+    fi
+    printf -v "$output_name" '%s' "$allocation_output"
+    coverage_acquiring=false
+    coverage_finish_pending_signal
+    return "$allocation_status"
 }
 
 coverage_acquire_directory() {
@@ -573,7 +619,7 @@ if [[ "$coverage_lock_requested" == true ]]; then
             fi
             coverage_child_published=true
             if [[ -f "$coverage_report" || -L "$coverage_report" ]]; then
-                coverage_child_backup_dir=$(mktemp -d "$project_root/.coverage-run.XXXXXX") || {
+                coverage_allocate_directory "$project_root/.coverage-run.XXXXXX" coverage_child_backup_dir || {
                     echo "error: unable to create same-filesystem nested coverage backup directory under $project_root" >&2
                     exit 1
                 }
@@ -600,7 +646,7 @@ if [[ "$coverage_lock_requested" == true ]]; then
             echo "error: unable to write coverage lock owner; lock: $coverage_lock" >&2
             exit 1
         fi
-        coverage_transaction_dir=$(mktemp -d "$coverage_lock/transaction.XXXXXX") || {
+        coverage_allocate_directory "$coverage_lock/transaction.XXXXXX" coverage_transaction_dir || {
             echo "error: unable to create coverage transaction directory; lock: $coverage_lock" >&2
             exit 1
         }
@@ -613,7 +659,7 @@ if [[ "$coverage_lock_requested" == true ]]; then
         export RS_INFRA_COVERAGE_LOCK_OWNER_PID=$$
         export RS_INFRA_COVERAGE_TRANSACTION_ID=$coverage_transaction_id
         if [[ -f "$coverage_report" || -L "$coverage_report" ]]; then
-            coverage_backup_dir=$(mktemp -d "$project_root/.coverage-run.XXXXXX") || {
+            coverage_allocate_directory "$project_root/.coverage-run.XXXXXX" coverage_backup_dir || {
                 echo "error: unable to create same-filesystem coverage report backup directory under $project_root" >&2
                 exit 1
             }
