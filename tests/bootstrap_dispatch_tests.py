@@ -1570,11 +1570,8 @@ class BootstrapDispatchTests(unittest.TestCase):
                 "RS_INFRA_CACHE_DIR": str(root / "cache"),
                 "SYNC_CALL_LOG": str(call_log),
             }
-            for bootstrap in (
-                REPO / "assets/bootstrap.sh",
-                REPO / ".infra/bootstrap.sh",
-            ):
-                installed = bootstrap == REPO / ".infra/bootstrap.sh"
+            for bootstrap in (REPO / "assets/bootstrap.sh",):
+                installed = False
                 prewarm_log = root / "manager-args"
                 manager.write_text(
                     "#!/usr/bin/env bash\n"
@@ -1603,6 +1600,54 @@ class BootstrapDispatchTests(unittest.TestCase):
                                 ["prewarm", "--project", str(project),
                                  *(["--install-style-analyzer"] if installed and "--configs-only" not in option else [])],
                             )
+
+    def test_template_and_self_bootstrap_update_defer_analyzer_and_obey_modes(self) -> None:
+        for bootstrap in (BOOTSTRAP, REPO / ".infra/bootstrap.sh"):
+            for option, install_analyzer, prewarm in (
+                ("--yes", True, True),
+                ("--configs-only", False, True),
+                ("--dry-run", False, False),
+                ("--status", False, False),
+            ):
+                with self.subTest(bootstrap=bootstrap, option=option), tempfile.TemporaryDirectory(prefix="bootstrap-template-dispatch-") as temp:
+                    root = Path(temp)
+                    env, revision, _ = self.make_bootstrap_fixture(root, bootstrap)
+                    shared = Path(env["RS_INFRA_CACHE_DIR"]) / "rs-infra/sources/rs-infra-tools" / revision
+                    package = shared / "assets/project-bootstrap"
+                    (shared / ".git").mkdir(parents=True)
+                    (shared / ".infra/lib").mkdir(parents=True)
+                    package.mkdir(parents=True)
+                    sync_log = root / "sync-args"
+                    (package / "sync.py").write_text(
+                        "import os, sys\n"
+                        "with open(os.environ['SYNC_CALL_LOG'], 'w', encoding='utf-8') as stream:\n"
+                        "    stream.write('\\n'.join(sys.argv[1:]))\n",
+                        encoding="utf-8",
+                    )
+                    env.update(
+                        SYNC_CALL_LOG=str(sync_log),
+                        CARGO_TARGET_DIR="/data/cargo/target/paseo/2534da1c-7f61-4998-93e3-35ea9296ff8f/rs-infra-tools-de842c26ef15fdbd09eb0250",
+                    )
+
+                    result = subprocess.run(
+                        ["bash", str(bootstrap), ".infra/bin/bootstrap-update.sh", option],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    sync_args = sync_log.read_text(encoding="utf-8").splitlines()
+                    self.assertIn("--defer-style-analyzer-install", sync_args)
+                    self.assertIn(option, sync_args)
+                    cargo_log = Path(env["CARGO_LOG"])
+                    if prewarm:
+                        cargo_args = cargo_log.read_text(encoding="utf-8")
+                        self.assertIn("prewarm", cargo_args)
+                        if install_analyzer:
+                            self.assertIn("--install-style-analyzer", cargo_args)
+                        else:
+                            self.assertNotIn("--install-style-analyzer", cargo_args)
+                    else:
+                        self.assertFalse(cargo_log.exists())
 
     def test_project_updater_uses_main_even_with_a_stale_local_pin(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-update-pin-") as temp:

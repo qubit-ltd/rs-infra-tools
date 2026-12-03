@@ -121,7 +121,11 @@ resolve_local_manager() {
 
 local_manager_selected=false
 manager_pin_fallback=false
-if resolve_local_manager; then
+bootstrap_update=false
+if [[ "$entrypoint" == ".infra/bin/bootstrap-update.sh" ]]; then
+    # Refresh the installed bootstrap from upstream even if a CI pin is stale.
+    bootstrap_update=true
+elif resolve_local_manager; then
     local_manager_selected=true
 else
     resolve_status=$?
@@ -141,7 +145,8 @@ else
     fi
 fi
 
-if [[ "$local_manager_pin_declared" == false && "$local_manager_selected" == false && -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
+manager_bin=
+if [[ "$bootstrap_update" == false && "$local_manager_pin_declared" == false && "$local_manager_selected" == false && -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
     shared_root=$RS_INFRA_SHARED_ROOT
     manager_bin=$RS_INFRA_TOOLS_BIN
 else
@@ -171,7 +176,6 @@ else
         }
         shared_root="$cache_root/sources/rs-infra-tools/$manager_revision"
     fi
-    manager_bin="$cache_root/tools/rs-infra-tools/$manager_revision/$(rustc -vV | awk '/^host:/ { print $2 }')/$(rustc --version | tr ' /' '__')/bin/rs-infra-tools"
     lock="$cache_root/locks/manager-$manager_revision.lock"
     lock_timeout_seconds=${RS_INFRA_BOOTSTRAP_LOCK_TIMEOUT_SECONDS-600}
     [[ "$lock_timeout_seconds" =~ ^[0-9]+$ ]] || {
@@ -263,7 +267,10 @@ else
             echo "error: cached rs-infra-tools checkout does not match $manager_revision" >&2; exit 1;
         }
     fi
-    if [[ ! -x "$manager_bin" ]]; then
+    if [[ "$bootstrap_update" == false ]]; then
+        manager_bin="$cache_root/tools/rs-infra-tools/$manager_revision/$(rustc -vV | awk '/^host:/ { print $2 }')/$(rustc --version | tr ' /' '__')/bin/rs-infra-tools"
+    fi
+    if [[ "$bootstrap_update" == false && ! -x "$manager_bin" ]]; then
         mkdir -p "$(dirname "$manager_bin")"
         manager_target_dir=${CARGO_TARGET_DIR:-"$cache_root/build/manager/$manager_revision/$(rustc -vV | awk '/^host:/ { print $2 }')/$(rustc --version | tr ' /' '__')"}
         infra_retry "fetch rs-infra-tools dependencies" env CARGO_TARGET_DIR="$manager_target_dir" cargo fetch --locked --manifest-path "$shared_root/Cargo.toml"
@@ -689,25 +696,23 @@ case "$entrypoint" in
             echo "error: Python 3.10 or later is required to update infrastructure files" >&2
             exit 2
         fi
-        "$python_cmd" "$shared_root/assets/project-bootstrap/sync.py" \
+        RS_INFRA_SOURCE_REVISION="$manager_revision" "$python_cmd" "$shared_root/assets/project-bootstrap/sync.py" \
             --project-root "$project_root" \
             --package-root "$shared_root/assets/project-bootstrap" \
             --defer-style-analyzer-install \
             "$@"
-        update_tools=true
-        install_analyzer=true
+        prewarm_args=(prewarm --project "$project_root" --install-style-analyzer)
         for arg in "$@"; do
             case "$arg" in
-                --dry-run|--status) update_tools=false ;;
-                --configs-only) install_analyzer=false ;;
+                --dry-run|--status) exit 0 ;;
+                --configs-only) prewarm_args=(prewarm --project "$project_root") ;;
             esac
         done
-        if [[ "$update_tools" == true ]]; then
-            if [[ "$install_analyzer" == true ]]; then
-                "$manager_bin" prewarm --project "$project_root" --install-style-analyzer
-            else
-                "$manager_bin" prewarm --project "$project_root"
-            fi
+        manager_target_dir=${CARGO_TARGET_DIR:-"$cache_root/build/bootstrap-update/$manager_revision"}
+        if ! env CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
+            --manifest-path "$shared_root/Cargo.toml" \
+            --package qubit-infra-tools --bin rs-infra-tools -- "${prewarm_args[@]}"; then
+            echo "warning: tool prewarm failed after bootstrap synchronization; see the error above" >&2
         fi
         ;;
     .infra/bin/align-ci.sh)

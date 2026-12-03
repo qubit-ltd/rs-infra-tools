@@ -37,8 +37,10 @@ has_cargo_target() {
 
 is_workspace_detachment_error() {
     local output=$1 error_count
-    error_count=$(printf '%s\n' "$output" | grep -c '^error' || true)
-    [[ "$error_count" -eq 1 && "$output" == *"current package believes it's in a workspace when it's not"* ]]
+    error_count=$(printf '%s\n' "$output" | grep -Ec '^error(\[E[0-9]+\])?: ' || true)
+    [[ "$error_count" -eq 1 ]] || return 1
+    printf '%s\n' "$output" | grep -Fxq "error: current package believes it's in a workspace when it's not:" \
+        || printf '%s\n' "$output" | grep -Fxq "error: current package believes it's in a workspace when it's not"
 }
 
 while IFS= read -r -d '' manifest; do
@@ -49,7 +51,7 @@ while IFS= read -r -d '' manifest; do
         continue
     fi
     echo "Updating Cargo dependencies in $crate_dir"
-    if output=$(cargo update --manifest-path "$manifest" 2>&1); then
+    if output=$(CARGO_TERM_COLOR=never cargo update --manifest-path "$manifest" 2>&1); then
         printf '%s\n' "$output"
     else
         status=$?
