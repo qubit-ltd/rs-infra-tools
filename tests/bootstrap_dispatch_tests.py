@@ -163,7 +163,8 @@ class BootstrapDispatchTests(unittest.TestCase):
             '#!/usr/bin/env bash\n'
             'printf "report:%s\\n" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
             'if [[ "${REPORT_FAIL:-0}" != 0 ]]; then exit "$REPORT_FAIL"; fi\n'
-            'printf "fresh-report\\n" > "$RS_INFRA_PROJECT_ROOT/coverage.json"\n', encoding="utf-8"
+            'if [[ "${REPORT_SKIP:-0}" == 1 ]]; then exit 0; fi\n'
+            'if [[ "${REPORT_PRESERVE_MANAGER_REPORT:-0}" != 1 || ! -f "$RS_INFRA_PROJECT_ROOT/coverage.json" ]]; then printf "fresh-report\\n" > "$RS_INFRA_PROJECT_ROOT/coverage.json"; fi\n', encoding="utf-8"
         )
         cleanup = shared / ".infra/lib/cleanup-build-artifacts.sh"
         cleanup.write_text(
@@ -187,9 +188,30 @@ class BootstrapDispatchTests(unittest.TestCase):
         manager.write_text(
             '#!/usr/bin/env bash\n'
             'printf "manager:%s:%s\\n" "$*" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
-            'if [[ -n "${BLOCK_MARKER:-}" ]]; then touch "$BLOCK_MARKER"; sleep "${BLOCK_SECONDS:-2}"; fi\n'
+            'if [[ -n "${BLOCK_MARKER:-}" && "$*" == *rs-infra-coverage* && ( -z "${BLOCK_MATCH:-}" || "$*" == *"$BLOCK_MATCH"* ) ]]; then\n'
+            '  touch "$BLOCK_MARKER"; [[ -z "${BLOCK_WRITER_PID_FILE:-}" ]] || printf "%s\\n" "$$" > "$BLOCK_WRITER_PID_FILE"\n'
+            '  if [[ -n "${BLOCK_RELEASE:-}" ]]; then while [[ ! -e "$BLOCK_RELEASE" ]]; do sleep 0.02; done; else sleep "${BLOCK_SECONDS:-2}"; fi\n'
+            'fi\n'
+            'if [[ "$*" == *rs-infra-coverage* && "$*" == *--label* ]]; then\n'
+            '  label="${*: -1}"; printf "child-%s\\n" "$label" > "$RS_INFRA_PROJECT_ROOT/coverage.json"\n'
+            '  if [[ "$label" == A ]]; then touch "$FIRST_CHILD_MARKER"; while [[ ! -e "$RELEASE_FIRST_CHILD" ]]; do sleep 0.02; done; fi\n'
+            'fi\n'
+            'if [[ "${RUN_NESTED_SIBLINGS:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
+            '  env REPORT_PRESERVE_MANAGER_REPORT=1 bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --label A & child_a=$!\n'
+            '  while [[ ! -e "$FIRST_CHILD_MARKER" ]]; do sleep 0.02; done\n'
+            '  wait "$child_a"\n'
+            '  env REPORT_PRESERVE_MANAGER_REPORT=1 bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --label B\n'
+            'fi\n'
             'if [[ "${RUN_NESTED_COVERAGE:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
             '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --check-project-files --nested\n'
+            'fi\n'
+            'if [[ "${RUN_NESTED_NO_REPORT:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
+            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --first\n'
+            '  env REPORT_SKIP=1 bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --second\n'
+            'fi\n'
+            'if [[ "${RUN_NESTED_INTERRUPT:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
+            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --first\n'
+            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --interrupt\n'
             'fi\n'
             'if [[ "${MANAGER_REPORT_BEFORE_FAIL:-0}" == 1 && "${MANAGER_EXIT_STATUS:-0}" != 0 ]]; then printf "partial-report\\n" > "$RS_INFRA_PROJECT_ROOT/coverage.json"; fi\n'
             'exit "${MANAGER_EXIT_STATUS:-0}"\n', encoding="utf-8"
@@ -310,6 +332,142 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertIn(str(lock), blocked_ci.stderr)
             self.assertEqual(report.read_text(encoding="utf-8"), "unchanged\n")
             self.assertFalse(call_log.exists())
+
+    def test_nested_coverage_children_serialize_before_touching_report(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-nested-coverage-siblings-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root)
+            report = project / "coverage.json"
+            report.write_text("parent-report\n", encoding="utf-8")
+            marker = root / "first-child-entered"
+            release = root / "release-first-child"
+            child_env = env | {
+                "RUN_NESTED_SIBLINGS": "1",
+                "FIRST_CHILD_MARKER": str(marker),
+                "RELEASE_FIRST_CHILD": str(release),
+            }
+            parent = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/ci-check.sh"],
+                env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline and not marker.exists():
+                    if parent.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists(), "first nested child did not enter its collector")
+                lock = project / "target/infra/coverage-run.lock"
+                owner = (lock / "pid").read_text(encoding="utf-8").strip()
+                self.assertEqual(owner, str(parent.pid))
+                self.assertTrue((lock / "child-run.lock").is_dir())
+                competing = subprocess.run(
+                    ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh", "--label", "B"],
+                    env=child_env | {"RS_INFRA_COVERAGE_LOCK_OWNER_PID": owner},
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertNotEqual(competing.returncode, 0)
+                self.assertIn(str(lock / "child-run.lock"), competing.stderr)
+                self.assertEqual(report.read_text(encoding="utf-8"), "child-A\n")
+                self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), owner)
+                self.assertTrue((lock / "child-run.lock").is_dir())
+                release.touch()
+                stdout, stderr = parent.communicate(timeout=10)
+                self.assertEqual(parent.returncode, 0, stdout + stderr + call_log.read_text(encoding="utf-8"))
+                self.assertEqual(report.read_text(encoding="utf-8"), "child-B\n")
+                self.assertFalse(lock.exists())
+                calls = call_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(sum(line.startswith("report:") for line in calls), 2)
+            finally:
+                release.touch()
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
+
+    def test_nested_coverage_without_new_report_restores_its_own_input(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-nested-coverage-restore-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root)
+            env["RUN_NESTED_NO_REPORT"] = "1"
+            report = project / "coverage.json"
+            report.write_text("parent-report\n", encoding="utf-8")
+            result = self.run_coverage_entry(project, env, "ci-check")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
+            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+            self.assertEqual(call_log.read_text(encoding="utf-8").count("report:locked"), 2)
+
+    def test_interrupted_nested_coverage_keeps_locks_and_backup_until_recovery(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-nested-coverage-interrupt-") as temp:
+            root = Path(temp)
+            project, env, _ = self.make_coverage_fixture(root)
+            marker = root / "nested-writer-entered"
+            release = root / "release-nested-writer"
+            writer_pid_file = root / "nested-writer.pid"
+            env.update(
+                RUN_NESTED_INTERRUPT="1",
+                BLOCK_MARKER=str(marker),
+                BLOCK_MATCH="--interrupt",
+                BLOCK_RELEASE=str(release),
+                BLOCK_WRITER_PID_FILE=str(writer_pid_file),
+            )
+            report = project / "coverage.json"
+            report.write_text("parent-report\n", encoding="utf-8")
+            parent = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/ci-check.sh"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline and not marker.exists():
+                    if parent.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists(), "nested report writer did not reach its barrier")
+                lock = project / "target/infra/coverage-run.lock"
+                child_lock = lock / "child-run.lock"
+                child_pid = int((child_lock / "pid").read_text(encoding="utf-8"))
+                child_backup = Path((child_lock / "backup-path").read_text(encoding="utf-8").strip())
+                writer_pid = int(writer_pid_file.read_text(encoding="utf-8"))
+                self.assertEqual(child_backup.read_text(encoding="utf-8"), "fresh-report\n")
+
+                os.kill(child_pid, signal_module.SIGTERM)
+                time.sleep(0.1)
+                self.assertIsNone(parent.poll(), "parent should wait while the report writer remains gated")
+                self.assertTrue(child_lock.is_dir())
+                self.assertTrue(child_backup.exists())
+                os.kill(writer_pid, 0)
+
+                release.touch()
+                stdout, stderr = parent.communicate(timeout=10)
+                self.assertNotEqual(parent.returncode, 0, stdout + stderr)
+                self.assertTrue(lock.is_dir(), stderr)
+                self.assertTrue(child_lock.is_dir(), stderr)
+                self.assertTrue(child_backup.exists(), stderr)
+                self.assertIn("preserving coverage lock", stderr)
+                self.assertFalse(report.exists(), "interrupted child must leave its saved report for deliberate recovery")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(writer_pid, 0)
+
+                parent_backup = Path((lock / "backup-path").read_text(encoding="utf-8").strip())
+                self.assertEqual(parent_backup.read_text(encoding="utf-8"), "parent-report\n")
+                os.replace(child_backup, report)
+                child_backup.parent.rmdir()
+                parent_backup.unlink()
+                parent_backup.parent.rmdir()
+                shutil.rmtree(lock)
+
+                retry = self.run_coverage_entry(project, env, "coverage")
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
+                self.assertFalse(lock.exists())
+            finally:
+                release.touch()
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
 
     def test_normal_ci_competing_with_coverage_does_not_change_the_report(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-ci-race-") as temp:

@@ -316,6 +316,10 @@ coverage_backup_dir=
 coverage_backup=
 coverage_preserve_lock=false
 coverage_cleanup_needed=false
+coverage_child_owned=false
+coverage_child_backup_dir=
+coverage_child_backup=
+coverage_parent_owner=
 if [[ "$coverage_check_project_files" == true ]]; then
     [[ -x "$coverage_hook" ]] || {
         echo "error: --check-project-files requires executable project hook $coverage_hook" >&2
@@ -329,9 +333,35 @@ elif [[ "$entrypoint" == ".infra/bin/ci-check.sh" && -x "$coverage_hook" ]]; the
     coverage_cleanup_needed=true
 fi
 
+coverage_finish_report_backup() {
+    local backup_path=$1 lock_path=$2
+    [[ -f "$backup_path" ]] || return 0
+    if [[ ! -e "$coverage_report" && ! -L "$coverage_report" ]]; then
+        mv -- "$backup_path" "$coverage_report" || {
+            echo "error: unable to restore prior coverage report; backup: $backup_path; lock: $lock_path" >&2
+            return 1
+        }
+    else
+        rm -f -- "$backup_path" || {
+            echo "error: unable to remove prior coverage report backup; backup: $backup_path; lock: $lock_path" >&2
+            return 1
+        }
+    fi
+}
+
 coverage_transaction_finish() {
     local task_status=$? cleanup_status=0
     trap - EXIT TERM INT HUP
+    if [[ "$coverage_lock_owned" == true ]]; then
+        if ! mkdir "$coverage_lock/child-run.lock" 2>/dev/null; then
+            echo "error: unable to close nested coverage admission; preserving coverage lock at $coverage_lock and report backup at ${coverage_backup:-<none>}" >&2
+            exit 1
+        fi
+        printf '%s\n' "$$" > "$coverage_lock/child-run.lock/pid" || {
+            echo "error: unable to record coverage admission lock owner; preserving coverage lock at $coverage_lock" >&2
+            exit 1
+        }
+    fi
     if [[ "$coverage_cleanup_needed" == true ]]; then
         set +e
         ( exit "$task_status" )
@@ -342,17 +372,31 @@ coverage_transaction_finish() {
             task_status=$cleanup_status
         fi
     fi
+    if [[ "$coverage_child_owned" == true ]]; then
+        if ! coverage_finish_report_backup "$coverage_child_backup" "$coverage_lock/child-run.lock"; then
+            task_status=1
+            coverage_preserve_lock=true
+        fi
+        if [[ -n "$coverage_child_backup_dir" && -d "$coverage_child_backup_dir" && "$coverage_preserve_lock" == false ]]; then
+            rmdir "$coverage_child_backup_dir" || { task_status=1; coverage_preserve_lock=true; }
+        fi
+        if [[ "$coverage_preserve_lock" == false ]]; then
+            rm -f -- "$coverage_lock/child-run.lock/pid" "$coverage_lock/child-run.lock/backup-path" || {
+                task_status=1
+                coverage_preserve_lock=true
+            }
+        fi
+        if [[ "$coverage_preserve_lock" == false ]]; then
+            rmdir "$coverage_lock/child-run.lock" || {
+                echo "error: unable to release nested coverage lock; lock: $coverage_lock/child-run.lock" >&2
+                task_status=1
+            }
+        fi
+    fi
     if [[ "$coverage_lock_owned" == true ]]; then
-        if [[ -f "$coverage_backup" ]]; then
-            if [[ ! -e "$coverage_report" && ! -L "$coverage_report" ]]; then
-                if ! mv -- "$coverage_backup" "$coverage_report"; then
-                    echo "error: unable to restore prior coverage report; backup: $coverage_backup; lock: $coverage_lock" >&2
-                    task_status=1
-                    coverage_preserve_lock=true
-                fi
-            else
-                rm -f -- "$coverage_backup" || { task_status=1; coverage_preserve_lock=true; }
-            fi
+        if ! coverage_finish_report_backup "$coverage_backup" "$coverage_lock"; then
+            task_status=1
+            coverage_preserve_lock=true
         fi
         if [[ -n "$coverage_backup_dir" && -d "$coverage_backup_dir" && "$coverage_preserve_lock" == false ]]; then
             rmdir "$coverage_backup_dir" || {
@@ -386,7 +430,40 @@ if [[ "$coverage_lock_requested" == true ]]; then
     inherited_owner=${RS_INFRA_COVERAGE_LOCK_OWNER_PID:-}
     if [[ -n "$inherited_owner" && -d "$coverage_lock" && -f "$coverage_lock/pid" ]] &&
         [[ "$(cat "$coverage_lock/pid" 2>/dev/null || true)" == "$inherited_owner" ]]; then
-        : # A parent ci-check owns this lock and the report backup.
+        if [[ "$entrypoint" == ".infra/bin/coverage.sh" ]]; then
+            coverage_parent_owner=$inherited_owner
+            coverage_child_lock="$coverage_lock/child-run.lock"
+            if ! mkdir "$coverage_child_lock" 2>/dev/null; then
+                echo "error: nested coverage is already running or parent is closing; lock: $coverage_child_lock" >&2
+                exit 1
+            fi
+            coverage_child_owned=true
+            if ! printf '%s\n' "$$" > "$coverage_child_lock/pid"; then
+                echo "error: unable to write nested coverage lock owner; lock: $coverage_child_lock" >&2
+                exit 1
+            fi
+            if [[ ! -d "$coverage_lock" || ! -f "$coverage_lock/pid" ]] ||
+                [[ "$(cat "$coverage_lock/pid" 2>/dev/null || true)" != "$coverage_parent_owner" ]]; then
+                echo "error: parent coverage owner changed while acquiring nested lock; lock: $coverage_lock; child lock: $coverage_child_lock" >&2
+                exit 1
+            fi
+            trap coverage_transaction_finish EXIT
+            trap 'coverage_transaction_signal TERM 143' TERM
+            trap 'coverage_transaction_signal INT 130' INT
+            trap 'coverage_transaction_signal HUP 129' HUP
+            if [[ -f "$coverage_report" || -L "$coverage_report" ]]; then
+                coverage_child_backup_dir=$(mktemp -d "$project_root/.coverage-run.XXXXXX") || {
+                    echo "error: unable to create same-filesystem nested coverage backup directory under $project_root" >&2
+                    exit 1
+                }
+                coverage_child_backup="$coverage_child_backup_dir/coverage.json.before"
+                if ! printf '%s\n' "$coverage_child_backup" > "$coverage_child_lock/backup-path" ||
+                    ! mv -- "$coverage_report" "$coverage_child_backup"; then
+                    echo "error: unable to preserve nested coverage report; report: $coverage_report; backup: $coverage_child_backup; lock: $coverage_child_lock" >&2
+                    exit 1
+                fi
+            fi
+        fi
     else
         mkdir -p "$(dirname "$coverage_lock")"
         if ! mkdir "$coverage_lock" 2>/dev/null; then
