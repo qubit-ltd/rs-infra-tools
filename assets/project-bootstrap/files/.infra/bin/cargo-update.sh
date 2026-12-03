@@ -35,6 +35,12 @@ has_cargo_target() {
     [[ -f "$crate_dir/src/lib.rs" || -f "$crate_dir/src/main.rs" ]]
 }
 
+is_workspace_detachment_error() {
+    local output=$1 error_count
+    error_count=$(printf '%s\n' "$output" | grep -c '^error' || true)
+    [[ "$error_count" -eq 1 && "$output" == *"current package believes it's in a workspace when it's not"* ]]
+}
+
 while IFS= read -r -d '' manifest; do
     [[ "$manifest" == "$project_root/Cargo.toml" ]] && continue
     crate_dir=${manifest%/Cargo.toml}
@@ -47,7 +53,7 @@ while IFS= read -r -d '' manifest; do
         printf '%s\n' "$output"
     else
         status=$?
-        if [[ "$output" == *"current package believes it's in a workspace when it's not"* ]]; then
+        if is_workspace_detachment_error "$output"; then
             echo "Skipping Cargo manifest outside its workspace: $manifest"
             continue
         fi

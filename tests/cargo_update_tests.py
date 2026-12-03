@@ -60,6 +60,45 @@ class CargoUpdateTests(unittest.TestCase):
             self.assertTrue(any("later/Cargo.toml" in call for call in calls), calls)
             self.assertIn("Skipping Cargo manifest outside its workspace", result.stdout)
 
+    def test_does_not_skip_workspace_detachment_with_another_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "project"
+            script = root / ".infra/bin/cargo-update.sh"
+            excluded_fixture = root / "tests/fixtures/excluded"
+            bin_dir = Path(directory) / "bin"
+            for path in (script.parent, root / "src", excluded_fixture / "src", bin_dir):
+                path.mkdir(parents=True)
+
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "root-crate"\nversion = "0.1.0"\nedition = "2024"\n'
+                '[workspace]\n'
+            )
+            (root / "src/lib.rs").write_text("")
+            (excluded_fixture / "Cargo.toml").write_text(
+                '[package]\nname = "excluded-fixture"\nversion = "0.1.0"\nedition = "2024"\n'
+            )
+            (excluded_fixture / "src/lib.rs").write_text("")
+            script.write_bytes(SCRIPT.read_bytes())
+            script.chmod(0o755)
+            cargo = bin_dir / "cargo"
+            cargo.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "$*" == *"excluded/Cargo.toml" ]]; then\n'
+                '  echo "error: current package believes it\'s in a workspace when it\'s not" >&2\n'
+                '  echo "error: unrelated manifest failure" >&2\n'
+                '  exit 101\n'
+                'fi\n'
+            )
+            cargo.chmod(0o755)
+
+            env = os.environ.copy()
+            env.update(PATH=f"{bin_dir}:{env['PATH']}")
+            result = subprocess.run(["bash", str(script)], env=env, text=True, capture_output=True)
+
+            self.assertEqual(result.returncode, 101)
+            self.assertIn("error: unrelated manifest failure", result.stderr)
+            self.assertNotIn("Skipping Cargo manifest outside its workspace", result.stdout)
+
     def test_scans_fixtures_and_skips_manifests_without_targets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "project"
