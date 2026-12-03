@@ -1573,8 +1573,8 @@ class BootstrapDispatchTests(unittest.TestCase):
             for bootstrap in (
                 REPO / "assets/bootstrap.sh",
                 REPO / ".infra/bootstrap.sh",
-                BOOTSTRAP,
             ):
+                installed = bootstrap == REPO / ".infra/bootstrap.sh"
                 prewarm_log = root / "manager-args"
                 manager.write_text(
                     "#!/usr/bin/env bash\n"
@@ -1593,7 +1593,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                         self.assertEqual(
                             call_log.read_text().splitlines(),
                             ["--project-root", str(project), "--package-root", str(package),
-                             *(["--defer-style-analyzer-install"] if bootstrap == BOOTSTRAP else []), *option],
+                             *(["--defer-style-analyzer-install"] if installed else []), *option],
                         )
                         if "--dry-run" in option or "--status" in option:
                             self.assertFalse(prewarm_log.exists())
@@ -1601,8 +1601,62 @@ class BootstrapDispatchTests(unittest.TestCase):
                             self.assertEqual(
                                 prewarm_log.read_text().splitlines(),
                                 ["prewarm", "--project", str(project),
-                                 *(["--install-style-analyzer"] if bootstrap == BOOTSTRAP and "--configs-only" not in option else [])],
+                                 *(["--install-style-analyzer"] if installed and "--configs-only" not in option else [])],
                             )
+
+    def test_project_updater_uses_main_even_with_a_stale_local_pin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-update-pin-") as temp:
+            root = Path(temp)
+            env, revision, _ = self.make_bootstrap_fixture(root, BOOTSTRAP)
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            pin = project / ".infra/ci/local-path-dependencies.tsv"
+            pin.parent.mkdir(parents=True)
+            pinned_revision = "f" * 40
+            pin_bytes = f"../local\thttps://github.com/qubit-ltd/rs-infra-tools.git\t{pinned_revision}\n"
+            pin.write_text(pin_bytes, encoding="utf-8")
+            (root / "local/.git").mkdir(parents=True)
+            bootstrap = project / ".infra/bootstrap.sh"
+            shutil.copy2(BOOTSTRAP, bootstrap)
+            updater = project / "update-infra.sh"
+            shutil.copy2(REPO / "assets/project-bootstrap/files/update-infra.sh", updater)
+            shared = root / "cache/rs-infra/sources/rs-infra-tools" / revision
+            package = shared / "assets/project-bootstrap"
+            package.mkdir(parents=True)
+            (shared / ".git").mkdir()
+            (package / "sync.py").write_text(
+                "import os, sys\n"
+                "print(os.environ['RS_INFRA_SOURCE_REVISION'], *sys.argv[1:], sep='\\n')\n",
+                encoding="utf-8",
+            )
+            cargo = root / "bin/cargo"
+            cargo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$CARGO_LOG"\nexit 7\n', encoding="utf-8")
+            env |= {
+                "RS_INFRA_SHARED_ROOT": str(root / "local"),
+                "RS_INFRA_TOOLS_BIN": env["MANAGER_STUB"],
+                "RS_INFRA_SOURCE_REVISION": pinned_revision,
+            }
+            for option in ("--dry-run", "--status", "--yes"):
+                with self.subTest(option=option):
+                    result = subprocess.run(
+                        ["bash", str(updater), option], env=env, capture_output=True, text=True, timeout=6,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [
+                        revision, "--project-root", str(project), "--package-root", str(package),
+                        "--defer-style-analyzer-install", option,
+                    ])
+                    if option == "--yes":
+                        self.assertIn("tool prewarm failed", result.stderr)
+                        self.assertIn("--install-style-analyzer", Path(env["CARGO_LOG"]).read_text())
+                    else:
+                        self.assertFalse(Path(env["CARGO_LOG"]).exists())
+                    self.assertEqual(pin.read_text(encoding="utf-8"), pin_bytes)
+            git_log = Path(env["GIT_LOG"]).read_text()
+            self.assertEqual(git_log.count("ls-remote https://github.com/qubit-ltd/rs-infra-tools.git refs/heads/main"), 3)
+            self.assertNotIn(f"-C {root / 'local'}", git_log)
+            result = self.run_bootstrap(bootstrap, env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SHA mismatch", result.stderr)
 
     def test_infra_tool_wrapper_runs_cached_platform_binary(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-platform-") as temp:
