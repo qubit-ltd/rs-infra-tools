@@ -216,7 +216,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             'fi\n'
             'if [[ "${RUN_NESTED_INTERRUPT:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
             '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --first\n'
-            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --interrupt\n'
+            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --interrupt 2> "${NESTED_STDERR_CAPTURE:-/dev/null}"\n'
             'fi\n'
             'if [[ "${MANAGER_REPORT_BEFORE_FAIL:-0}" == 1 && "${MANAGER_EXIT_STATUS:-0}" != 0 ]]; then printf "partial-report\\n" > "$RS_INFRA_PROJECT_ROOT/coverage.json"; fi\n'
             'exit "${MANAGER_EXIT_STATUS:-0}"\n', encoding="utf-8"
@@ -293,6 +293,85 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertEqual(failed_hook.returncode, 17, failed_hook.stdout + failed_hook.stderr)
             self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
             self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+
+    def test_coverage_parent_setup_failures_roll_back_and_retry(self) -> None:
+        for entrypoint in ("coverage", "ci-check"):
+            for failure in ("mktemp", "parent-pid", "term"):
+                with self.subTest(entrypoint=entrypoint, failure=failure), tempfile.TemporaryDirectory(
+                    prefix="bootstrap-coverage-setup-failure-"
+                ) as temp:
+                    root = Path(temp)
+                    project, env, call_log = self.make_coverage_fixture(root)
+                    report = project / "coverage.json"
+                    report.write_text("old-report\n", encoding="utf-8")
+                    wrapper_dir = root / "fault-bin"
+                    wrapper_dir.mkdir()
+                    real_mktemp = shutil.which("mktemp")
+                    assert real_mktemp is not None
+                    ready = root / "mktemp-ready"
+                    release = root / "mktemp-release"
+                    wrapper = wrapper_dir / "mktemp"
+                    wrapper.write_text(
+                        "#!/usr/bin/env bash\n"
+                        'target="${@: -1}"\n'
+                        'case "$target" in\n'
+                        '  */coverage-run.lock/transaction.XXXXXX)\n'
+                        '    case "${SETUP_FAULT:-}" in\n'
+                        '      mktemp) exit 73 ;;\n'
+                        '      parent-pid) dir=$("$REAL_MKTEMP" "$@"); mkdir "$dir/parent-pid"; printf "%s\\n" "$dir"; exit 0 ;;\n'
+                        '      term) dir=$("$REAL_MKTEMP" "$@"); touch "$SETUP_READY"; while [[ ! -e "$SETUP_RELEASE" ]]; do sleep 0.02; done; printf "%s\\n" "$dir"; exit 0 ;;\n'
+                        '    esac\n'
+                        '    ;;\n'
+                        'esac\n'
+                        'exec "$REAL_MKTEMP" "$@"\n', encoding="utf-8"
+                    )
+                    wrapper.chmod(0o755)
+                    fault_env = env | {
+                        "PATH": f"{wrapper_dir}{os.pathsep}{env['PATH']}",
+                        "REAL_MKTEMP": real_mktemp,
+                        "SETUP_FAULT": failure,
+                        "SETUP_READY": str(ready),
+                        "SETUP_RELEASE": str(release),
+                    }
+                    lock = project / "target/infra/coverage-run.lock"
+                    command = ["bash", str(project / ".infra/bootstrap.sh"), f".infra/bin/{entrypoint}.sh"]
+                    if failure == "term":
+                        process = subprocess.Popen(command, env=fault_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        try:
+                            deadline = time.time() + 5
+                            while time.time() < deadline and not ready.exists() and process.poll() is None:
+                                time.sleep(0.02)
+                            self.assertTrue(ready.exists(), "transaction mktemp wrapper did not reach its barrier")
+                            process.send_signal(signal_module.SIGTERM)
+                            release.touch()
+                            stdout, stderr = process.communicate(timeout=10)
+                            self.assertEqual(process.returncode, 143, stdout + stderr)
+                        finally:
+                            release.touch()
+                            if process.poll() is None:
+                                process.kill()
+                                process.wait(timeout=5)
+                    else:
+                        failed = subprocess.run(command, env=fault_env, capture_output=True, text=True, timeout=10)
+                        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+                        expected = "transaction directory" if failure == "mktemp" else "transaction owner"
+                        self.assertIn(expected, failed.stderr)
+                    self.assertEqual(report.read_text(encoding="utf-8"), "old-report\n")
+                    self.assertFalse(lock.exists(), stderr if failure == "term" else "")
+                    self.assertFalse(call_log.exists(), "setup failure must happen before collectors, report writers, hooks, and cleanup")
+
+                    retry = self.run_coverage_entry(project, env, entrypoint)
+                    self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                    self.assertEqual(
+                        report.read_text(encoding="utf-8"),
+                        "fresh-report\n" if entrypoint == "coverage" else "old-report\n",
+                    )
+                    self.assertFalse(lock.exists())
+                    calls = call_log.read_text(encoding="utf-8")
+                    if entrypoint == "ci-check":
+                        self.assertIn("manager:", calls)
+                    else:
+                        self.assertIn("report:", calls)
 
     def test_top_level_coverage_recovers_symlink_directory_entries(self) -> None:
         for link_kind, target_name, target_exists in (
@@ -702,6 +781,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                 BLOCK_MATCH="--interrupt",
                 BLOCK_RELEASE=str(release),
                 BLOCK_WRITER_PID_FILE=str(writer_pid_file),
+                NESTED_STDERR_CAPTURE=str(root / "nested-child.stderr"),
             )
             report = project / "coverage.json"
             report.write_text("parent-report\n", encoding="utf-8")
@@ -746,10 +826,13 @@ class BootstrapDispatchTests(unittest.TestCase):
 
                 parent_backup = Path((lock / "backup-path").read_text(encoding="utf-8").strip())
                 self.assertEqual(parent_backup.read_text(encoding="utf-8"), "parent-report\n")
-                self.assertIn(str(child_lock), stderr)
-                self.assertIn(str(child_backup), stderr)
                 self.assertIn(str(parent_backup), stderr)
                 self.assertIn(str(transaction_dir / "child-run.lock"), stderr)
+                child_stderr = (root / "nested-child.stderr").read_text(encoding="utf-8")
+                self.assertIn(str(child_lock), child_stderr)
+                self.assertIn(str(child_backup), child_stderr)
+                self.assertIn(f"parent report backup marker at {lock / 'backup-path'}", child_stderr)
+                self.assertNotIn("parent report backup at <none>", child_stderr)
                 os.replace(child_backup, report)
                 child_backup.parent.rmdir()
                 parent_backup.unlink()
@@ -760,6 +843,48 @@ class BootstrapDispatchTests(unittest.TestCase):
                 self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
                 self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
                 self.assertFalse(lock.exists())
+            finally:
+                release.touch()
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
+
+    def test_interrupted_nested_coverage_diagnostic_marks_missing_parent_backup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-nested-coverage-no-parent-backup-") as temp:
+            root = Path(temp)
+            project, env, _ = self.make_coverage_fixture(root)
+            marker = root / "nested-writer-entered"
+            release = root / "release-nested-writer"
+            child_stderr_path = root / "nested-child.stderr"
+            env.update(
+                RUN_NESTED_INTERRUPT="1",
+                BLOCK_MARKER=str(marker),
+                BLOCK_MATCH="--interrupt",
+                BLOCK_RELEASE=str(release),
+                NESTED_STDERR_CAPTURE=str(child_stderr_path),
+            )
+            parent = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/ci-check.sh"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline and not marker.exists() and parent.poll() is None:
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists(), "nested report writer did not reach its barrier")
+                lock = project / "target/infra/coverage-run.lock"
+                child_lock = next(lock.glob("transaction.*/child-run.lock"))
+                child_backup = Path((child_lock / "backup-path").read_text(encoding="utf-8").strip())
+                os.kill(int((child_lock / "pid").read_text(encoding="utf-8")), signal_module.SIGTERM)
+                release.touch()
+                stdout, stderr = parent.communicate(timeout=10)
+                self.assertNotEqual(parent.returncode, 0, stdout + stderr)
+                self.assertFalse((lock / "backup-path").exists())
+                self.assertTrue(child_backup.is_file())
+                child_stderr = child_stderr_path.read_text(encoding="utf-8")
+                self.assertIn(str(child_backup), child_stderr)
+                self.assertIn(f"parent report backup marker at {lock / 'backup-path'}", child_stderr)
+                self.assertNotIn("parent report backup at <none>", child_stderr)
             finally:
                 release.touch()
                 if parent.poll() is None:

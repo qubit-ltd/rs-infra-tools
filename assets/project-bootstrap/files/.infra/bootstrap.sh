@@ -311,6 +311,7 @@ coverage_hook="$project_root/.infra/project-coverage-check.local.sh"
 coverage_report="$project_root/coverage.json"
 coverage_lock="$project_root/target/infra/coverage-run.lock"
 coverage_lock_owned=false
+coverage_transaction_published=false
 coverage_lock_requested=false
 coverage_backup_dir=
 coverage_backup=
@@ -353,8 +354,54 @@ coverage_finish_report_backup() {
 }
 
 coverage_transaction_finish() {
-    local task_status=$? cleanup_status=0
+    local task_status=$? cleanup_status=0 rollback_failed=false rollback_transaction
     trap - EXIT TERM INT HUP
+    if [[ "$coverage_lock_owned" == true && "$coverage_transaction_published" != true ]]; then
+        if [[ -n "$coverage_transaction_dir" && -d "$coverage_transaction_dir" ]]; then
+            if [[ -d "$coverage_transaction_dir/parent-pid" ]]; then
+                rmdir "$coverage_transaction_dir/parent-pid" 2>/dev/null || rollback_failed=true
+            else
+                rm -f -- "$coverage_transaction_dir/parent-pid" || rollback_failed=true
+            fi
+            if [[ "$rollback_failed" == false ]] && ! rmdir "$coverage_transaction_dir"; then
+                echo "error: unable to remove unpublished coverage transaction; residual path: $coverage_transaction_dir" >&2
+                rollback_failed=true
+            elif [[ -d "$coverage_transaction_dir" ]]; then
+                echo "error: unable to remove unpublished coverage transaction; residual path: $coverage_transaction_dir" >&2
+            fi
+        fi
+        if [[ -d "$coverage_lock" && "$(cat "$coverage_lock/pid" 2>/dev/null || true)" == "$$" ]]; then
+            for rollback_transaction in "$coverage_lock"/transaction.*; do
+                [[ -d "$rollback_transaction" ]] || continue
+                rm -rf -- "$rollback_transaction" || {
+                    echo "error: unable to remove unpublished coverage transaction; residual path: $rollback_transaction" >&2
+                    rollback_failed=true
+                }
+            done
+        fi
+        if [[ -d "$coverage_lock" ]]; then
+            if [[ "$(cat "$coverage_lock/pid" 2>/dev/null || true)" == "$$" || -d "$coverage_lock/pid" ]]; then
+                if [[ -d "$coverage_lock/pid" ]]; then
+                    rmdir "$coverage_lock/pid" 2>/dev/null || rollback_failed=true
+                else
+                    rm -f -- "$coverage_lock/pid" || rollback_failed=true
+                fi
+                if [[ "$rollback_failed" == false ]] && ! rmdir "$coverage_lock"; then
+                    echo "error: unable to release unpublished coverage lock; residual path: $coverage_lock" >&2
+                    rollback_failed=true
+                elif [[ -d "$coverage_lock" ]]; then
+                    echo "error: unable to release unpublished coverage lock; residual path: $coverage_lock" >&2
+                fi
+            else
+                echo "error: unable to release unpublished coverage lock; ownership changed, residual path: $coverage_lock" >&2
+                rollback_failed=true
+            fi
+        fi
+        if [[ "$rollback_failed" == true && "$task_status" == 0 ]]; then
+            task_status=1
+        fi
+        exit "$task_status"
+    fi
     if [[ "$coverage_lock_owned" == true ]]; then
         if [[ -z "$coverage_transaction_dir" || ! -d "$coverage_transaction_dir" ]] ||
             ! mkdir "$coverage_transaction_dir/child-run.lock" 2>/dev/null; then
@@ -424,11 +471,15 @@ coverage_transaction_finish() {
 
 coverage_transaction_signal() {
     local signal_name=$1 exit_status=$2
-    trap - EXIT TERM INT HUP
+    trap - TERM INT HUP
     trap '' TERM INT HUP
     if [[ "$coverage_child_owned" == true ]]; then
-        echo "error: bootstrap received $signal_name; preserving nested coverage lock at $coverage_child_lock, parent lock at $coverage_lock, child report backup at ${coverage_child_backup:-<none>}, and parent report backup at ${coverage_backup:-<none>}. Confirm this bootstrap and its report-writing child processes have stopped before recovering the marked backups and removing the lock directory." >&2
+        trap - EXIT
+        echo "error: bootstrap received $signal_name; preserving nested coverage lock at $coverage_child_lock, parent lock at $coverage_lock, child report backup at ${coverage_child_backup:-<none>}, and parent report backup marker at $coverage_lock/backup-path. Confirm this bootstrap and its report-writing child processes have stopped before recovering the marked backups and removing the lock directory." >&2
+    elif [[ "$coverage_lock_owned" == true && "$coverage_transaction_published" != true ]]; then
+        echo "error: bootstrap received $signal_name before publishing coverage transaction; rolling back owned parent lock at $coverage_lock and transaction at ${coverage_transaction_dir:-<none>}." >&2
     else
+        trap - EXIT
         echo "error: bootstrap received $signal_name; preserving coverage lock at $coverage_lock, child slot at ${coverage_transaction_dir:-$coverage_lock}/child-run.lock, and report backup at ${coverage_backup:-<none>}. Confirm this bootstrap and its report-writing child processes have stopped before recovering the marked backup and removing the lock directory." >&2
     fi
     exit "$exit_status"
@@ -490,15 +541,14 @@ if [[ "$coverage_lock_requested" == true ]]; then
             exit 1
         fi
         coverage_lock_owned=true
-        if ! printf '%s\n' "$$" > "$coverage_lock/pid"; then
-            echo "error: unable to write coverage lock owner; lock: $coverage_lock" >&2
-            rm -rf -- "$coverage_lock"
-            exit 1
-        fi
         trap coverage_transaction_finish EXIT
         trap 'coverage_transaction_signal TERM 143' TERM
         trap 'coverage_transaction_signal INT 130' INT
         trap 'coverage_transaction_signal HUP 129' HUP
+        if ! printf '%s\n' "$$" > "$coverage_lock/pid"; then
+            echo "error: unable to write coverage lock owner; lock: $coverage_lock" >&2
+            exit 1
+        fi
         coverage_transaction_dir=$(mktemp -d "$coverage_lock/transaction.XXXXXX") || {
             echo "error: unable to create coverage transaction directory; lock: $coverage_lock" >&2
             exit 1
@@ -508,6 +558,7 @@ if [[ "$coverage_lock_requested" == true ]]; then
             echo "error: unable to record coverage transaction owner; transaction: $coverage_transaction_dir; lock: $coverage_lock" >&2
             exit 1
         fi
+        coverage_transaction_published=true
         export RS_INFRA_COVERAGE_LOCK_OWNER_PID=$$
         export RS_INFRA_COVERAGE_TRANSACTION_ID=$coverage_transaction_id
         if [[ -f "$coverage_report" || -L "$coverage_report" ]]; then
