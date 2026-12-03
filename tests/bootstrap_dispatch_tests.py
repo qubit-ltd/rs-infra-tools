@@ -54,11 +54,13 @@ class BootstrapDispatchTests(unittest.TestCase):
         cargo.chmod(0o755)
 
         env = os.environ.copy()
+        env.pop("CARGO_TARGET_DIR", None)
         env.update({
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "REAL_GIT": real_git,
             "GIT_CALL_LOG": str(git_log),
             "GIT_CONFIG_COUNT": "1",
+            "GIT_ALLOW_PROTOCOL": ":".join(dict.fromkeys([*os.environ.get("GIT_ALLOW_PROTOCOL", "").split(":"), "file"] if os.environ.get("GIT_ALLOW_PROTOCOL") else ["file"])),
             "GIT_CONFIG_KEY_0": f"url.file://{remotes}/.insteadOf",
             "GIT_CONFIG_VALUE_0": "https://github.com/qubit-ltd/",
             "GIT_AUTHOR_NAME": "Bootstrap Test",
@@ -1505,7 +1507,8 @@ class BootstrapDispatchTests(unittest.TestCase):
                     )
                     env.update(
                         SYNC_CALL_LOG=str(sync_log),
-                        CARGO_TARGET_DIR="/data/cargo/target/paseo/2534da1c-7f61-4998-93e3-35ea9296ff8f/rs-infra-tools-de842c26ef15fdbd09eb0250",
+                        CARGO_TARGET_DIR=str(root / "caller-target"),
+                        FIXTURE_CARGO_TARGET_DIR=str(root / "caller-target"),
                     )
 
                     result = subprocess.run(
@@ -2051,8 +2054,8 @@ class BootstrapDispatchTests(unittest.TestCase):
             'printf "%s|%s|%s\\n" "$*" "${CARGO_TARGET_DIR-<unset>}" "${PATH}" >> "$CARGO_LOG"\n'
             'if [[ "$*" == *prewarm* ]]; then exit "${CARGO_PREWARM_EXIT_STATUS:-0}"; fi\n'
             'if [[ "${1:-}" == build ]]; then\n'
-            '  mkdir -p "$CARGO_TARGET_DIR/release"\n'
-            '  cp "$MANAGER_STUB" "$CARGO_TARGET_DIR/release/rs-infra-tools"\n'
+            '  mkdir -p "$FIXTURE_CARGO_TARGET_DIR/release"\n'
+            '  cp "$MANAGER_STUB" "$FIXTURE_CARGO_TARGET_DIR/release/rs-infra-tools"\n'
             'fi\n'
         )
         for command in ("git", "rustc", "cargo"):
@@ -2071,6 +2074,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             "CARGO_LOG": str(root / "cache" / "cargo.log"),
             "DOWNSTREAM_ENV_LOG": str(root / "cache" / "downstream-env.log"),
             "MANAGER_STUB": str(manager_stub),
+            "FIXTURE_CARGO_TARGET_DIR": str(root / "cache" / "rs-infra" / "build" / "manager" / revision / "x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"),
         }
         for name in ("RS_INFRA_SHARED_ROOT", "RS_INFRA_TOOLS_BIN", "RS_INFRA_BIN_DIR"):
             env.pop(name, None)
@@ -2089,16 +2093,24 @@ class BootstrapDispatchTests(unittest.TestCase):
 
     def test_bootstrap_manager_build_keeps_target_environment_local(self) -> None:
         for bootstrap in (REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh", REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh"):
-            for original_target in (None, "", "/tmp/original-project-target"):
+            for original_target in (None, "", "caller-target"):
                 with self.subTest(bootstrap=bootstrap, original_target=original_target), tempfile.TemporaryDirectory(prefix="bootstrap-manager-env-") as temp:
                     root = Path(temp)
                     env, revision, _ = self.make_bootstrap_fixture(root, bootstrap)
                     if original_target is None:
                         env.pop("CARGO_TARGET_DIR", None)
                     else:
+                        original_target = str(root / original_target) if original_target else original_target
                         env["CARGO_TARGET_DIR"] = original_target
+                    env["FIXTURE_CARGO_TARGET_DIR"] = original_target or f"{root}/cache/rs-infra/build/manager/{revision}/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"
+                    sentinel = root / "caller-sentinel"
+                    sentinel.write_bytes(b"caller-owned\x00bytes\n")
+                    sentinel.chmod(0o751)
+                    env["CALLER_SENTINEL"] = str(sentinel)
                     first = self.run_bootstrap(bootstrap, env)
                     self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                    self.assertEqual(sentinel.read_bytes(), b"caller-owned\x00bytes\n")
+                    self.assertEqual(sentinel.stat().st_mode & 0o777, 0o751)
                     cargo_lines = (root / "cache" / "cargo.log").read_text().splitlines()
                     self.assertEqual(len(cargo_lines), 2)
                     manager_target = original_target or f"{root}/cache/rs-infra/build/manager/{revision}/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"
@@ -2379,8 +2391,8 @@ class BootstrapDispatchTests(unittest.TestCase):
                     '    touch "$TERM_SIGNAL_SENT"\n'
                     '    while [[ ! -e "$CACHE_WRITER_GATE" ]]; do sleep 0.02; done\n'
                     '    touch "$CACHE_WRITER_FINISHED"\n'
-                    '    mkdir -p "$CARGO_TARGET_DIR/release"\n'
-                    '    cp "$MANAGER_STUB" "$CARGO_TARGET_DIR/release/rs-infra-tools"\n'
+                    '    mkdir -p "$FIXTURE_CARGO_TARGET_DIR/release"\n'
+                    '    cp "$MANAGER_STUB" "$FIXTURE_CARGO_TARGET_DIR/release/rs-infra-tools"\n'
                     '    ;;\n'
                     'esac\n'
                 )

@@ -8,7 +8,7 @@
 
 - 首次安装时，入口从 `rs-infra-tools/main` 获取项目模板，使用 Python 同步受管理文件并创建 `.infra`。同步成功后，通过 `cargo run --locked` 从刚获取的 manager 源码构建并运行 `prewarm`。
 - 后续更新时，入口调用 `.infra/bootstrap.sh` 的 `bootstrap-update` 路由。该路由从官方 `rs-infra-tools/main` 解析当次提交，再用该提交的 `sync.py` 同步托管文件。本地候选 checkout 和继承的 manager 环境变量不参与更新源选择。
-- 同步成功后，更新入口用同一次获取的 manager 尝试预热工具。预热失败会输出警告，此时同步已完成，工具可能仍需重新准备。工具二进制按源码提交、主机目标和 Rust 版本缓存。
+- 同步成功后，更新入口用同一次获取的 manager 尝试预热工具。同步和本地快照已经安装完成；预热失败会保留原非零退出码，并提示工具可能仍需准备。可运行 `./update-infra.sh --check` 检查已安装快照，再按输出补跑预热或重新执行更新。工具二进制按源码提交、主机目标和 Rust 版本缓存。
 
 首次运行环境需要 Git、Python 3.10 或更高版本、Rust 1.94 或更高版本以及 Cargo。Git/Python 用于首次安装；Cargo 从源码构建 manager 并准备工具。
 

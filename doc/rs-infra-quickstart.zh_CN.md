@@ -10,7 +10,7 @@ chmod +x update-infra.sh
 ./update-infra.sh
 ```
 
-这会创建 `.infra/`，同步脚本和共享配置，并准备工具。已有基础设施的项目也运行同一个命令更新。更新前可用 `./update-infra.sh --dry-run` 查看将变动的路径。更新后用 `./update-infra.sh --check` 校验已安装的受管文件与本地快照是否一致。
+这会创建 `.infra/`，同步脚本和共享配置，并准备工具。已有基础设施的项目也运行同一个命令更新。更新前可用 `./update-infra.sh --dry-run` 查看将变动的路径。更新后用 `./update-infra.sh --check` 校验已安装的受管文件与本地快照是否一致。若同步已成功但预热失败，快照仍已安装，命令会保留预热失败的非零退出码；根据运行输出补跑预热，或重新执行 `./update-infra.sh`。
 
 新项目需要默认 CI 配置时，先完成上面的初始化，再在 `.infra/bootstrap-update.toml` 中加入下面一行，然后再运行一次 `./update-infra.sh`。已有该文件的项目按需调整现有的 `profiles` 数组。
 

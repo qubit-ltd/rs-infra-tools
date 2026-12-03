@@ -40,7 +40,7 @@ class CargoUpdateTests(unittest.TestCase):
                 env = os.environ.copy()
                 env.update(
                     CARGO_TERM_COLOR=color,
-                    CARGO_TARGET_DIR="/data/cargo/target/paseo/2534da1c-7f61-4998-93e3-35ea9296ff8f/rs-infra-tools-de842c26ef15fdbd09eb0250",
+                    CARGO_TARGET_DIR=str(Path(directory) / "cargo-target"),
                 )
                 result = subprocess.run(
                     ["bash", str(script)], env=env, text=True, capture_output=True, timeout=60
@@ -74,7 +74,7 @@ class CargoUpdateTests(unittest.TestCase):
             script.write_bytes(SCRIPT.read_bytes())
             script.chmod(0o755)
             env = os.environ.copy()
-            env["CARGO_TARGET_DIR"] = "/data/cargo/target/paseo/2534da1c-7f61-4998-93e3-35ea9296ff8f/rs-infra-tools-de842c26ef15fdbd09eb0250"
+            env["CARGO_TARGET_DIR"] = str(Path(directory) / "cargo-target")
 
             result = subprocess.run(
                 ["bash", str(script)], env=env, text=True, capture_output=True, timeout=60
