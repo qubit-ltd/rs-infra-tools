@@ -318,12 +318,16 @@ coverage_backup=
 coverage_preserve_lock=false
 coverage_cleanup_needed=false
 coverage_child_owned=false
+coverage_child_published=false
 coverage_child_backup_dir=
 coverage_child_backup=
 coverage_parent_owner=
 coverage_transaction_dir=
 coverage_transaction_id=
 coverage_child_lock=
+coverage_acquiring=false
+coverage_pending_signal=
+coverage_pending_status=0
 if [[ "$coverage_check_project_files" == true ]]; then
     [[ -x "$coverage_hook" ]] || {
         echo "error: --check-project-files requires executable project hook $coverage_hook" >&2
@@ -370,17 +374,8 @@ coverage_transaction_finish() {
                 echo "error: unable to remove unpublished coverage transaction; residual path: $coverage_transaction_dir" >&2
             fi
         fi
-        if [[ -d "$coverage_lock" && "$(cat "$coverage_lock/pid" 2>/dev/null || true)" == "$$" ]]; then
-            for rollback_transaction in "$coverage_lock"/transaction.*; do
-                [[ -d "$rollback_transaction" ]] || continue
-                rm -rf -- "$rollback_transaction" || {
-                    echo "error: unable to remove unpublished coverage transaction; residual path: $rollback_transaction" >&2
-                    rollback_failed=true
-                }
-            done
-        fi
         if [[ -d "$coverage_lock" ]]; then
-            if [[ "$(cat "$coverage_lock/pid" 2>/dev/null || true)" == "$$" || -d "$coverage_lock/pid" ]]; then
+            if [[ "$coverage_lock_owned" == true ]]; then
                 if [[ -d "$coverage_lock/pid" ]]; then
                     rmdir "$coverage_lock/pid" 2>/dev/null || rollback_failed=true
                 else
@@ -400,6 +395,22 @@ coverage_transaction_finish() {
         if [[ "$rollback_failed" == true && "$task_status" == 0 ]]; then
             task_status=1
         fi
+        exit "$task_status"
+    fi
+    if [[ "$coverage_child_owned" == true && "$coverage_child_published" != true ]]; then
+        if [[ -d "$coverage_child_lock" && -d "$coverage_transaction_dir" &&
+            -f "$coverage_transaction_dir/parent-pid" &&
+            "$(cat "$coverage_transaction_dir/parent-pid" 2>/dev/null || true)" == "$coverage_parent_owner" ]]; then
+            if [[ -d "$coverage_child_lock/pid" ]]; then
+                rmdir "$coverage_child_lock/pid" 2>/dev/null || rollback_failed=true
+            else
+                rm -f -- "$coverage_child_lock/pid" || rollback_failed=true
+            fi
+            if [[ "$rollback_failed" == false ]]; then
+                rmdir "$coverage_child_lock" || rollback_failed=true
+            fi
+        fi
+        if [[ "$rollback_failed" == true && "$task_status" == 0 ]]; then task_status=1; fi
         exit "$task_status"
     fi
     if [[ "$coverage_lock_owned" == true ]]; then
@@ -423,7 +434,7 @@ coverage_transaction_finish() {
             task_status=$cleanup_status
         fi
     fi
-    if [[ "$coverage_child_owned" == true ]]; then
+    if [[ "$coverage_child_owned" == true && "$coverage_child_published" == true ]]; then
         if ! coverage_finish_report_backup "$coverage_child_backup" "$coverage_child_lock"; then
             task_status=1
             coverage_preserve_lock=true
@@ -471,6 +482,17 @@ coverage_transaction_finish() {
 
 coverage_transaction_signal() {
     local signal_name=$1 exit_status=$2
+    if [[ "$coverage_acquiring" == true ]]; then
+        if [[ -z "$coverage_pending_signal" ]]; then
+            coverage_pending_signal=$signal_name
+            coverage_pending_status=$exit_status
+        fi
+        return 0
+    fi
+    if [[ "$coverage_child_owned" == true && "$coverage_child_published" != true ]]; then
+        echo "error: bootstrap received $signal_name before publishing nested coverage lock; rolling back owned child slot at $coverage_child_lock." >&2
+        exit "$exit_status"
+    fi
     trap - TERM INT HUP
     trap '' TERM INT HUP
     if [[ "$coverage_child_owned" == true ]]; then
@@ -483,6 +505,37 @@ coverage_transaction_signal() {
         echo "error: bootstrap received $signal_name; preserving coverage lock at $coverage_lock, child slot at ${coverage_transaction_dir:-$coverage_lock}/child-run.lock, and report backup at ${coverage_backup:-<none>}. Confirm this bootstrap and its report-writing child processes have stopped before recovering the marked backup and removing the lock directory." >&2
     fi
     exit "$exit_status"
+}
+
+coverage_mkdir_atomic() {
+    ( trap '' TERM INT HUP; exec mkdir "$1" )
+}
+
+coverage_finish_pending_signal() {
+    if [[ -n "$coverage_pending_signal" ]]; then
+        local signal_name=$coverage_pending_signal exit_status=$coverage_pending_status
+        coverage_pending_signal=
+        coverage_transaction_signal "$signal_name" "$exit_status"
+    fi
+}
+
+coverage_acquire_directory() {
+    local path=$1 owner_kind=$2 mkdir_status
+    coverage_acquiring=true
+    if coverage_mkdir_atomic "$path"; then
+        mkdir_status=0
+    else
+        mkdir_status=$?
+    fi
+    coverage_acquiring=false
+    if (( mkdir_status == 0 )); then
+        case "$owner_kind" in
+            parent) coverage_lock_owned=true ;;
+            child) coverage_child_owned=true ;;
+        esac
+    fi
+    coverage_finish_pending_signal
+    return "$mkdir_status"
 }
 
 if [[ "$coverage_lock_requested" == true ]]; then
@@ -501,19 +554,16 @@ if [[ "$coverage_lock_requested" == true ]]; then
                 echo "error: nested coverage parent transaction is no longer active; lock: $coverage_lock; transaction: $coverage_transaction_dir" >&2
                 exit 1
             fi
-            if ! mkdir "$coverage_child_lock" 2>/dev/null; then
-                echo "error: nested coverage is already running or parent is closing; lock: $coverage_child_lock" >&2
-                exit 1
-            fi
-            coverage_child_owned=true
             trap coverage_transaction_finish EXIT
             trap 'coverage_transaction_signal TERM 143' TERM
             trap 'coverage_transaction_signal INT 130' INT
             trap 'coverage_transaction_signal HUP 129' HUP
+            if ! coverage_acquire_directory "$coverage_child_lock" child 2>/dev/null; then
+                echo "error: nested coverage is already running or parent is closing; lock: $coverage_child_lock" >&2
+                exit 1
+            fi
             if ! printf '%s\n' "$$" > "$coverage_child_lock/pid"; then
                 echo "error: unable to write nested coverage lock owner; lock: $coverage_child_lock" >&2
-                rm -rf -- "$coverage_child_lock"
-                coverage_child_owned=false
                 exit 1
             fi
             if [[ ! -d "$coverage_lock" || ! -f "$coverage_lock/pid" ]] ||
@@ -521,6 +571,7 @@ if [[ "$coverage_lock_requested" == true ]]; then
                 echo "error: parent coverage owner changed while acquiring nested lock; lock: $coverage_lock; child lock: $coverage_child_lock" >&2
                 exit 1
             fi
+            coverage_child_published=true
             if [[ -f "$coverage_report" || -L "$coverage_report" ]]; then
                 coverage_child_backup_dir=$(mktemp -d "$project_root/.coverage-run.XXXXXX") || {
                     echo "error: unable to create same-filesystem nested coverage backup directory under $project_root" >&2
@@ -536,15 +587,14 @@ if [[ "$coverage_lock_requested" == true ]]; then
         fi
     else
         mkdir -p "$(dirname "$coverage_lock")"
-        if ! mkdir "$coverage_lock" 2>/dev/null; then
-            echo "error: coverage is already running for this project; lock: $coverage_lock" >&2
-            exit 1
-        fi
-        coverage_lock_owned=true
         trap coverage_transaction_finish EXIT
         trap 'coverage_transaction_signal TERM 143' TERM
         trap 'coverage_transaction_signal INT 130' INT
         trap 'coverage_transaction_signal HUP 129' HUP
+        if ! coverage_acquire_directory "$coverage_lock" parent 2>/dev/null; then
+            echo "error: coverage is already running for this project; lock: $coverage_lock" >&2
+            exit 1
+        fi
         if ! printf '%s\n' "$$" > "$coverage_lock/pid"; then
             echo "error: unable to write coverage lock owner; lock: $coverage_lock" >&2
             exit 1

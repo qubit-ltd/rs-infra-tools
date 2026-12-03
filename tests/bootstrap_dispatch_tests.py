@@ -296,7 +296,7 @@ class BootstrapDispatchTests(unittest.TestCase):
 
     def test_coverage_parent_setup_failures_roll_back_and_retry(self) -> None:
         for entrypoint in ("coverage", "ci-check"):
-            for failure in ("mktemp", "parent-pid", "term"):
+            for failure in ("mktemp", "parent-pid", "term", "mkdir-term"):
                 with self.subTest(entrypoint=entrypoint, failure=failure), tempfile.TemporaryDirectory(
                     prefix="bootstrap-coverage-setup-failure-"
                 ) as temp:
@@ -308,6 +308,8 @@ class BootstrapDispatchTests(unittest.TestCase):
                     wrapper_dir.mkdir()
                     real_mktemp = shutil.which("mktemp")
                     assert real_mktemp is not None
+                    real_mkdir = shutil.which("mkdir")
+                    assert real_mkdir is not None
                     ready = root / "mktemp-ready"
                     release = root / "mktemp-release"
                     wrapper = wrapper_dir / "mktemp"
@@ -326,22 +328,34 @@ class BootstrapDispatchTests(unittest.TestCase):
                         'exec "$REAL_MKTEMP" "$@"\n', encoding="utf-8"
                     )
                     wrapper.chmod(0o755)
+                    mkdir_wrapper = wrapper_dir / "mkdir"
+                    mkdir_wrapper.write_text(
+                        "#!/usr/bin/env bash\n"
+                        'target="${@: -1}"\n'
+                        '"$REAL_MKDIR" "$@" || exit $?\n'
+                        'if [[ "${SETUP_FAULT:-}" == mkdir-term && "$target" == */coverage-run.lock ]]; then\n'
+                        '  touch "$SETUP_READY"\n'
+                        '  while [[ ! -e "$SETUP_RELEASE" ]]; do sleep 0.02; done\n'
+                        'fi\n', encoding="utf-8"
+                    )
+                    mkdir_wrapper.chmod(0o755)
                     fault_env = env | {
                         "PATH": f"{wrapper_dir}{os.pathsep}{env['PATH']}",
                         "REAL_MKTEMP": real_mktemp,
+                        "REAL_MKDIR": real_mkdir,
                         "SETUP_FAULT": failure,
                         "SETUP_READY": str(ready),
                         "SETUP_RELEASE": str(release),
                     }
                     lock = project / "target/infra/coverage-run.lock"
                     command = ["bash", str(project / ".infra/bootstrap.sh"), f".infra/bin/{entrypoint}.sh"]
-                    if failure == "term":
+                    if failure in {"term", "mkdir-term"}:
                         process = subprocess.Popen(command, env=fault_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                         try:
                             deadline = time.time() + 5
                             while time.time() < deadline and not ready.exists() and process.poll() is None:
                                 time.sleep(0.02)
-                            self.assertTrue(ready.exists(), "transaction mktemp wrapper did not reach its barrier")
+                            self.assertTrue(ready.exists(), f"{failure} wrapper did not reach its barrier")
                             process.send_signal(signal_module.SIGTERM)
                             release.touch()
                             stdout, stderr = process.communicate(timeout=10)
@@ -708,13 +722,32 @@ class BootstrapDispatchTests(unittest.TestCase):
             )
             wrapper.chmod(0o755)
             failing_env = env | {"PATH": f"{wrapper_dir}{os.pathsep}{env['PATH']}", "REAL_MKDIR": real_mkdir}
-
-            parent_failure = self.run_coverage_entry(project, failing_env | {"FAIL_PID_LEVEL": "parent"}, "coverage")
             lock = project / "target/infra/coverage-run.lock"
-            self.assertNotEqual(parent_failure.returncode, 0)
-            self.assertIn("unable to write coverage lock owner", parent_failure.stderr)
-            self.assertFalse(lock.exists(), parent_failure.stderr)
-            self.assertFalse(call_log.exists())
+            bash_env = root / "bash-env"
+            bash_env.write_text(
+                'printf() {\n'
+                '  if [[ "${FAIL_PID_WRITE:-}" == empty && "$1" == "%s\\n" && "$2" == "$$" ]]; then return 1; fi\n'
+                '  if [[ "${FAIL_PID_WRITE:-}" == partial && "$1" == "%s\\n" && "$2" == "$$" ]]; then builtin printf %s "${2:0:1}"; return 1; fi\n'
+                '  builtin printf "$@"\n'
+                '}\nexport -f printf\n', encoding="utf-8"
+            )
+            for entrypoint in ("coverage", "ci-check"):
+                for write_failure in ("directory", "empty", "partial"):
+                    with self.subTest(entrypoint=entrypoint, write_failure=write_failure):
+                        write_env = failing_env | {"BASH_ENV": str(bash_env)}
+                        if write_failure == "directory":
+                            write_env["FAIL_PID_LEVEL"] = "parent"
+                        else:
+                            write_env["FAIL_PID_WRITE"] = write_failure
+                        parent_failure = self.run_coverage_entry(project, write_env, entrypoint)
+                        self.assertNotEqual(parent_failure.returncode, 0)
+                        self.assertIn("unable to write coverage lock owner", parent_failure.stderr)
+                        self.assertFalse(lock.exists(), parent_failure.stderr)
+                        self.assertFalse(call_log.exists())
+                        retry = self.run_coverage_entry(project, env, entrypoint)
+                        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                        self.assertFalse(lock.exists())
+                        call_log.unlink(missing_ok=True)
 
             marker = root / "parent-entered"
             release = root / "parent-release"
@@ -751,6 +784,81 @@ class BootstrapDispatchTests(unittest.TestCase):
                 self.assertFalse(lock.exists())
             finally:
                 release.touch()
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
+
+    def test_nested_coverage_term_during_child_slot_mkdir_rolls_back_only_child(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-child-mkdir-term-") as temp:
+            root = Path(temp)
+            project, env, _ = self.make_coverage_fixture(root)
+            parent_marker = root / "parent-entered"
+            parent_release = root / "parent-release"
+            parent = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                env=env | {"BLOCK_MARKER": str(parent_marker), "BLOCK_RELEASE": str(parent_release)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            wrapper_dir = root / "fault-bin"
+            wrapper_dir.mkdir()
+            real_mkdir = shutil.which("mkdir")
+            assert real_mkdir is not None
+            ready = root / "child-mkdir-ready"
+            release = root / "child-mkdir-release"
+            wrapper = wrapper_dir / "mkdir"
+            wrapper.write_text(
+                "#!/usr/bin/env bash\n"
+                'target="${@: -1}"\n'
+                '"$REAL_MKDIR" "$@" || exit $?\n'
+                'if [[ "$target" == */child-run.lock ]]; then\n'
+                '  touch "$CHILD_MKDIR_READY"\n'
+                '  while [[ ! -e "$CHILD_MKDIR_RELEASE" ]]; do sleep 0.02; done\n'
+                'fi\n', encoding="utf-8"
+            )
+            wrapper.chmod(0o755)
+            child_env = env | {
+                "PATH": f"{wrapper_dir}{os.pathsep}{env['PATH']}",
+                "REAL_MKDIR": real_mkdir,
+                "CHILD_MKDIR_READY": str(ready),
+                "CHILD_MKDIR_RELEASE": str(release),
+            }
+            child = None
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline and not parent_marker.exists() and parent.poll() is None:
+                    time.sleep(0.02)
+                self.assertTrue(parent_marker.exists(), "parent collector did not start")
+                lock = project / "target/infra/coverage-run.lock"
+                owner = (lock / "pid").read_text(encoding="utf-8").strip()
+                transaction_id = next(lock.glob("transaction.*")).name
+                child_env |= {
+                    "RS_INFRA_COVERAGE_LOCK_OWNER_PID": owner,
+                    "RS_INFRA_COVERAGE_TRANSACTION_ID": transaction_id,
+                }
+                child = subprocess.Popen(
+                    ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                    env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                deadline = time.time() + 5
+                while time.time() < deadline and not ready.exists() and child.poll() is None:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists(), "child mkdir wrapper did not reach its barrier")
+                child.send_signal(signal_module.SIGTERM)
+                release.touch()
+                stdout, stderr = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 143, stdout + stderr)
+                self.assertFalse((lock / transaction_id / "child-run.lock").exists(), stderr)
+                self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), owner)
+                parent_release.touch()
+                parent_stdout, parent_stderr = parent.communicate(timeout=10)
+                self.assertEqual(parent.returncode, 0, parent_stdout + parent_stderr)
+                self.assertFalse(lock.exists())
+            finally:
+                release.touch()
+                parent_release.touch()
+                if child is not None and child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
                 if parent.poll() is None:
                     parent.kill()
                     parent.wait(timeout=5)
