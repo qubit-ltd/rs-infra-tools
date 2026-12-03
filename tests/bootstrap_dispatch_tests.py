@@ -1649,6 +1649,29 @@ class BootstrapDispatchTests(unittest.TestCase):
                     else:
                         self.assertFalse(cargo_log.exists())
 
+    def test_template_and_self_bootstrap_update_propagate_prewarm_failure(self) -> None:
+        for bootstrap in (BOOTSTRAP, REPO / ".infra/bootstrap.sh"):
+            for option in ("--yes", "--configs-only"):
+                with self.subTest(bootstrap=bootstrap, option=option), tempfile.TemporaryDirectory(prefix="bootstrap-prewarm-failure-") as temp:
+                    root = Path(temp)
+                    env, revision, _ = self.make_bootstrap_fixture(root, bootstrap)
+                    shared = Path(env["RS_INFRA_CACHE_DIR"]) / "rs-infra/sources/rs-infra-tools" / revision
+                    package = shared / "assets/project-bootstrap"
+                    (shared / ".git").mkdir(parents=True)
+                    (shared / ".infra/lib").mkdir(parents=True)
+                    package.mkdir(parents=True)
+                    (package / "sync.py").write_text("pass\n", encoding="utf-8")
+                    env["CARGO_PREWARM_EXIT_STATUS"] = "23"
+
+                    result = subprocess.run(
+                        ["bash", str(bootstrap), ".infra/bin/bootstrap-update.sh", option],
+                        env=env, capture_output=True, text=True, timeout=10,
+                    )
+
+                    self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+                    self.assertIn("prewarm", Path(env["CARGO_LOG"]).read_text(encoding="utf-8"))
+                    self.assertNotIn("warning: tool prewarm failed", result.stderr)
+
     def test_project_updater_uses_main_even_with_a_stale_local_pin(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-update-pin-") as temp:
             root = Path(temp)
@@ -1685,13 +1708,13 @@ class BootstrapDispatchTests(unittest.TestCase):
                     result = subprocess.run(
                         ["bash", str(updater), option], env=env, capture_output=True, text=True, timeout=6,
                     )
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 7 if option == "--yes" else 0, result.stdout + result.stderr)
                     self.assertEqual(result.stdout.splitlines(), [
                         revision, "--project-root", str(project), "--package-root", str(package),
                         "--defer-style-analyzer-install", option,
                     ])
                     if option == "--yes":
-                        self.assertIn("tool prewarm failed", result.stderr)
+                        self.assertNotIn("tool prewarm failed", result.stderr)
                         self.assertIn("--install-style-analyzer", Path(env["CARGO_LOG"]).read_text())
                     else:
                         self.assertFalse(Path(env["CARGO_LOG"]).exists())
@@ -2137,6 +2160,7 @@ class BootstrapDispatchTests(unittest.TestCase):
         (bin_dir / "cargo").write_text(
             "#!/usr/bin/env bash\n"
             'printf "%s|%s|%s\\n" "$*" "${CARGO_TARGET_DIR-<unset>}" "${PATH}" >> "$CARGO_LOG"\n'
+            'if [[ "$*" == *prewarm* ]]; then exit "${CARGO_PREWARM_EXIT_STATUS:-0}"; fi\n'
             'if [[ "${1:-}" == build ]]; then\n'
             '  mkdir -p "$CARGO_TARGET_DIR/release"\n'
             '  cp "$MANAGER_STUB" "$CARGO_TARGET_DIR/release/rs-infra-tools"\n'
