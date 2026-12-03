@@ -527,13 +527,13 @@ coverage_acquire_directory() {
     else
         mkdir_status=$?
     fi
-    coverage_acquiring=false
     if (( mkdir_status == 0 )); then
         case "$owner_kind" in
             parent) coverage_lock_owned=true ;;
             child) coverage_child_owned=true ;;
         esac
     fi
+    coverage_acquiring=false
     coverage_finish_pending_signal
     return "$mkdir_status"
 }

@@ -296,7 +296,7 @@ class BootstrapDispatchTests(unittest.TestCase):
 
     def test_coverage_parent_setup_failures_roll_back_and_retry(self) -> None:
         for entrypoint in ("coverage", "ci-check"):
-            for failure in ("mktemp", "parent-pid", "term", "mkdir-term"):
+            for failure in ("mktemp", "parent-pid", "term", "mkdir-term", "owner-term"):
                 with self.subTest(entrypoint=entrypoint, failure=failure), tempfile.TemporaryDirectory(
                     prefix="bootstrap-coverage-setup-failure-"
                 ) as temp:
@@ -347,6 +347,17 @@ class BootstrapDispatchTests(unittest.TestCase):
                         "SETUP_READY": str(ready),
                         "SETUP_RELEASE": str(release),
                     }
+                    debug_env = root / "ownership-debug-env"
+                    debug_env.write_text(
+                        "set -T\n"
+                        "trap '\n"
+                        "  if [[ \"${INJECT_OWNERSHIP_TERM:-}\" == \"$BASH_COMMAND\" ]]; then\n"
+                        "    unset INJECT_OWNERSHIP_TERM\n"
+                        "    kill -TERM \"$BASHPID\"\n"
+                        "  fi\n"
+                        "' DEBUG\n",
+                        encoding="utf-8",
+                    )
                     lock = project / "target/infra/coverage-run.lock"
                     command = ["bash", str(project / ".infra/bootstrap.sh"), f".infra/bin/{entrypoint}.sh"]
                     if failure in {"term", "mkdir-term"}:
@@ -366,10 +377,18 @@ class BootstrapDispatchTests(unittest.TestCase):
                                 process.kill()
                                 process.wait(timeout=5)
                     else:
+                        if failure == "owner-term":
+                            fault_env |= {
+                                "BASH_ENV": str(debug_env),
+                                "INJECT_OWNERSHIP_TERM": "coverage_lock_owned=true",
+                            }
                         failed = subprocess.run(command, env=fault_env, capture_output=True, text=True, timeout=10)
-                        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-                        expected = "transaction directory" if failure == "mktemp" else "transaction owner"
-                        self.assertIn(expected, failed.stderr)
+                        if failure == "owner-term":
+                            self.assertEqual(failed.returncode, 143, failed.stdout + failed.stderr)
+                        else:
+                            self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+                            expected = "transaction directory" if failure == "mktemp" else "transaction owner"
+                            self.assertIn(expected, failed.stderr)
                     self.assertEqual(report.read_text(encoding="utf-8"), "old-report\n")
                     self.assertFalse(lock.exists(), stderr if failure == "term" else "")
                     self.assertFalse(call_log.exists(), "setup failure must happen before collectors, report writers, hooks, and cleanup")
@@ -855,6 +874,67 @@ class BootstrapDispatchTests(unittest.TestCase):
                 self.assertFalse(lock.exists())
             finally:
                 release.touch()
+                parent_release.touch()
+                if child is not None and child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
+
+    def test_nested_coverage_term_between_mkdir_result_and_owner_registration(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-child-owner-term-") as temp:
+            root = Path(temp)
+            project, env, _ = self.make_coverage_fixture(root)
+            parent_marker = root / "parent-entered"
+            parent_release = root / "parent-release"
+            parent = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                env=env | {"BLOCK_MARKER": str(parent_marker), "BLOCK_RELEASE": str(parent_release)},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            debug_env = root / "ownership-debug-env"
+            debug_env.write_text(
+                "set -T\n"
+                "trap '\n"
+                "  if [[ \"${INJECT_OWNERSHIP_TERM:-}\" == \"$BASH_COMMAND\" ]]; then\n"
+                "    unset INJECT_OWNERSHIP_TERM\n"
+                "    kill -TERM \"$BASHPID\"\n"
+                "  fi\n"
+                "' DEBUG\n",
+                encoding="utf-8",
+            )
+            child = None
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline and not parent_marker.exists() and parent.poll() is None:
+                    time.sleep(0.02)
+                self.assertTrue(parent_marker.exists(), "parent collector did not start")
+                lock = project / "target/infra/coverage-run.lock"
+                owner = (lock / "pid").read_text(encoding="utf-8").strip()
+                transaction_id = next(lock.glob("transaction.*")).name
+                child = subprocess.Popen(
+                    ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                    env=env | {
+                        "BASH_ENV": str(debug_env),
+                        "INJECT_OWNERSHIP_TERM": "coverage_child_owned=true",
+                        "RS_INFRA_COVERAGE_LOCK_OWNER_PID": owner,
+                        "RS_INFRA_COVERAGE_TRANSACTION_ID": transaction_id,
+                    },
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                stdout, stderr = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 143, stdout + stderr)
+                self.assertFalse(
+                    (lock / transaction_id / "child-run.lock").exists(),
+                    "TERM in the mkdir-result/owner-registration transition must roll back the owned child slot",
+                )
+                self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), owner)
+                parent_release.touch()
+                parent_stdout, parent_stderr = parent.communicate(timeout=10)
+                self.assertEqual(parent.returncode, 0, parent_stdout + parent_stderr)
+                self.assertFalse(lock.exists())
+            finally:
                 parent_release.touch()
                 if child is not None and child.poll() is None:
                     child.kill()
