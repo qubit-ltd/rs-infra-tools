@@ -601,10 +601,13 @@ case "$entrypoint" in
             esac
         done
         manager_target_dir=${CARGO_TARGET_DIR:-"$cache_root/build/bootstrap-update/$manager_revision"}
-        if ! env CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
+        if env CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
             --manifest-path "$shared_root/Cargo.toml" \
             --package qubit-infra-tools --bin rs-infra-tools -- "${prewarm_args[@]}"; then
-            echo "warning: tool prewarm failed after bootstrap synchronization; see the error above" >&2
+            :
+        else
+            prewarm_status=$?
+            exit "$prewarm_status"
         fi
         ;;
     .infra/bin/align-ci.sh)
