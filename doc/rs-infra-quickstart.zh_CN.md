@@ -57,7 +57,7 @@ jobs:
 共享工作流会先检查提交的基础设施快照，然后按 job 运行依赖基线、构建与验证、feature 矩阵、覆盖率及 Pages 等步骤。GitHub 上的 job 和平台由共享工作流及其 `with:` 输入控制。本地 `ci.toml` 用于编排器的本地检查，不能用它关闭共享工作流的独立 job。
 
 - **项目差异**可以通过 `jobs.rust-ci.with` 配置。例如 `rs-datatype` 设置 `fuzz-max-len: "16384"`。平台矩阵可以用 `verify-os: '["ubuntu-latest", "windows-latest", "macos-latest"]'`。已有项目专用 job 可以和 `rust-ci` 一起保留。
-- **本地路径依赖**写入 `.infra/ci/local-path-dependencies.tsv`，三列以 Tab 分隔，依次为相对路径、Git 仓库 URL、分支或固定提交 SHA。例如 `rs-local-files` 指定了 `../rs-operation` 的仓库与固定提交。
+- **本地路径依赖**仅在项目需要把其他源码 checkout 到指定路径时写入 `.infra/ci/local-path-dependencies.tsv`。三列以 Tab 分隔，依次为相对路径、Git 仓库 URL、固定提交 SHA。例如 `rs-local-files` 指定了 `../rs-operation` 的仓库与固定提交。基础设施工具直接跟随各官方仓库的 `main`，旧工具条目可移除。
 - **GitHub Pages** 的模板默认 `deploy: true`。需要发布时，在仓库 **Settings → Pages → Build and deployment** 将 **Source** 设为 **GitHub Actions**。只需要 CI 检查时，移除 `pages-default` profile 并将 `.infra/pages/pages.json` 中的 `deploy` 改为 `false`，保留该文件供工作流读取。[GitHub Pages 发布源设置](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
 
 ## 3. 其他脚本
