@@ -16,6 +16,509 @@ BOOTSTRAP = REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh"
 
 
 class BootstrapDispatchTests(unittest.TestCase):
+    def make_git_pin_fixture(self, root: Path, include_pin: bool = True) -> tuple[dict[str, str], str, str, dict[str, tuple[Path, str]]]:
+        """Build real remotes so bootstrap fetches the declared manager commit."""
+        remotes = root / "remotes"
+        remotes.mkdir()
+        project = root / "project"
+        project.mkdir()
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        real_git = shutil.which("git")
+        assert real_git is not None
+        git_log = root / "git.log"
+        git_wrapper = bin_dir / "git"
+        git_wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$*" >> "$GIT_CALL_LOG"\n'
+            'for arg in "$@"; do if [[ "$arg" == get-url ]]; then exec env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 "$REAL_GIT" "$@"; fi; done\n'
+            'exec "$REAL_GIT" "$@"\n', encoding="utf-8"
+        )
+        git_wrapper.chmod(0o755)
+        rustc = bin_dir / "rustc"
+        rustc.write_text(
+            '#!/usr/bin/env bash\n'
+            'if [[ "${1:-}" == -vV ]]; then echo "host: x86_64-unknown-linux-gnu"; '
+            'else echo "rustc 1.94.0 (fixture)"; fi\n', encoding="utf-8"
+        )
+        rustc.chmod(0o755)
+        cargo = bin_dir / "cargo"
+        cargo.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == build ]]; then\n'
+            '  mkdir -p "$CARGO_TARGET_DIR/release"\n'
+            '  printf "#!/usr/bin/env bash\\nexit 0\\n" > "$CARGO_TARGET_DIR/release/rs-infra-tools"\n'
+            '  chmod +x "$CARGO_TARGET_DIR/release/rs-infra-tools"\n'
+            "fi\n", encoding="utf-8"
+        )
+        cargo.chmod(0o755)
+
+        env = os.environ.copy()
+        env.update({
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "REAL_GIT": real_git,
+            "GIT_CALL_LOG": str(git_log),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.file://{remotes}/.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/qubit-ltd/",
+            "GIT_AUTHOR_NAME": "Bootstrap Test",
+            "GIT_AUTHOR_EMAIL": "bootstrap@example.invalid",
+            "GIT_COMMITTER_NAME": "Bootstrap Test",
+            "GIT_COMMITTER_EMAIL": "bootstrap@example.invalid",
+            "HOME": str(root),
+            "RS_INFRA_CACHE_DIR": str(root / "cache"),
+            "RS_INFRA_PROJECT_ROOT": str(project),
+            "RS_INFRA_NETWORK_MAX_ATTEMPTS": "1",
+            "RS_INFRA_BOOTSTRAP_LOCK_TIMEOUT_SECONDS": "3",
+            "HELPER_REVISION_LOG": str(root / "helper-revisions.log"),
+        })
+
+        def git(*args: str, cwd: Path | None = None) -> str:
+            result = subprocess.run([real_git, *args], cwd=cwd, env=env,
+                                    capture_output=True, text=True, check=True)
+            return result.stdout.strip()
+
+        repos: dict[str, tuple[Path, str]] = {}
+        manager_work = root / "manager-work"
+        manager_remote = remotes / "rs-infra-tools.git"
+        git("init", "--bare", str(manager_remote))
+        git("init", str(manager_work))
+        (manager_work / ".infra/lib").mkdir(parents=True)
+        (manager_work / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+        for name in ("cleanup-build-artifacts.sh", "network-retry.sh", "prepare-local-path-dependencies.sh"):
+            shutil.copyfile(REPO / ".infra/lib" / name, manager_work / ".infra/lib" / name)
+        helper_real = manager_work / ".infra/lib/prepare-local-path-dependencies.real.sh"
+        helper_real.write_text((manager_work / ".infra/lib/prepare-local-path-dependencies.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        helper_real.chmod(0o755)
+        helper = manager_work / ".infra/lib/prepare-local-path-dependencies.sh"
+        helper.write_text(
+            "#!/usr/bin/env bash\n# pinned helper revision\n"
+            'git -C "$RS_INFRA_SHARED_ROOT" rev-parse HEAD >> "$HELPER_REVISION_LOG"\n'
+            'exec "$(dirname "${BASH_SOURCE[0]}")/prepare-local-path-dependencies.real.sh" "$@"\n',
+            encoding="utf-8",
+        )
+        helper.chmod(0o755)
+        git("-C", str(manager_work), "remote", "add", "origin", "https://github.com/qubit-ltd/rs-infra-tools.git")
+        git("-C", str(manager_work), "add", ".")
+        git("-C", str(manager_work), "commit", "-m", "pin helper")
+        pin_revision = git("-C", str(manager_work), "rev-parse", "HEAD")
+        git("-C", str(manager_work), "push", "origin", "HEAD:refs/heads/main")
+        helper.write_text(
+            "#!/usr/bin/env bash\n# main helper revision\n"
+            'git -C "$RS_INFRA_SHARED_ROOT" rev-parse HEAD >> "$HELPER_REVISION_LOG"\n'
+            'exec "$(dirname "${BASH_SOURCE[0]}")/prepare-local-path-dependencies.real.sh" "$@"\n',
+            encoding="utf-8",
+        )
+        helper.chmod(0o755)
+        git("-C", str(manager_work), "add", ".infra/lib/prepare-local-path-dependencies.sh")
+        git("-C", str(manager_work), "commit", "-m", "main helper")
+        main_revision = git("-C", str(manager_work), "rev-parse", "HEAD")
+        git("-C", str(manager_work), "push", "origin", "HEAD:refs/heads/main", "--force")
+        git("--git-dir", str(manager_remote), "symbolic-ref", "HEAD", "refs/heads/main")
+        repos["rs-infra-tools"] = (manager_remote, pin_revision)
+
+        entries = []
+        if include_pin:
+            entries.append(("../deps/rs-infra-tools", "rs-infra-tools", pin_revision))
+        for name in ("rs-infra-ci", "rs-infra-coverage", "rs-infra-style"):
+            remote = remotes / f"{name}.git"
+            work = root / f"{name}-work"
+            git("init", "--bare", str(remote))
+            git("init", str(work))
+            (work / "fixture.txt").write_text(name, encoding="utf-8")
+            git("-C", str(work), "add", "fixture.txt")
+            git("-C", str(work), "commit", "-m", name)
+            revision = git("-C", str(work), "rev-parse", "HEAD")
+            git("-C", str(work), "remote", "add", "origin", f"https://github.com/qubit-ltd/{name}.git")
+            git("-C", str(work), "push", "origin", "HEAD:refs/heads/main")
+            git("--git-dir", str(remote), "symbolic-ref", "HEAD", "refs/heads/main")
+            entries.append((f"../deps/{name}", name, revision))
+            repos[name] = (remote, revision)
+        config = project / ".infra/ci/local-path-dependencies.tsv"
+        config.parent.mkdir(parents=True)
+        config.write_text("".join(
+            f"{path}\thttps://github.com/qubit-ltd/{name}.git\t{revision}\n"
+            for path, name, revision in entries
+        ), encoding="utf-8")
+        return env, pin_revision, main_revision, repos
+
+    def run_git_pin_prepare(self, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(BOOTSTRAP), ".infra/bin/prepare-local-path-dependencies.sh", *args],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+
+    def make_coverage_fixture(self, root: Path, hook: bool = True) -> tuple[Path, dict[str, str], Path]:
+        project = root / "project"
+        shared = root / "shared"
+        (project / ".infra/bin").mkdir(parents=True)
+        (shared / ".infra/lib").mkdir(parents=True)
+        bootstrap = project / ".infra/bootstrap.sh"
+        shutil.copyfile(BOOTSTRAP, bootstrap)
+        bootstrap.chmod(0o755)
+        (shared / ".infra/lib/prepare-local-path-dependencies.sh").write_text(
+            '#!/usr/bin/env bash\nprintf "prepare\\n" >> "$CALL_LOG"\n', encoding="utf-8"
+        )
+        (shared / ".infra/lib/coverage-report.sh").write_text(
+            '#!/usr/bin/env bash\n'
+            'printf "report:%s\\n" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
+            'if [[ "${REPORT_FAIL:-0}" != 0 ]]; then exit "$REPORT_FAIL"; fi\n'
+            'printf "fresh-report\\n" > "$RS_INFRA_PROJECT_ROOT/coverage.json"\n', encoding="utf-8"
+        )
+        cleanup = shared / ".infra/lib/cleanup-build-artifacts.sh"
+        cleanup.write_text(
+            '#!/usr/bin/env bash\n'
+            'cleanup_build_artifacts() { local status=$?; printf "cleanup:%s\\n" "$status" >> "$CALL_LOG"; return "$status"; }\n'
+            'if [[ -z "${RS_INFRA_CLEANUP_OWNER_PID:-}" ]]; then trap cleanup_build_artifacts EXIT; fi\n',
+            encoding="utf-8",
+        )
+        for path in (shared / ".infra/lib/prepare-local-path-dependencies.sh",
+                     shared / ".infra/lib/coverage-report.sh", cleanup):
+            path.chmod(0o755)
+        hook_path = project / ".infra/project-coverage-check.local.sh"
+        if hook:
+            hook_path.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf "hook:%s:%s\\n" "$1" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
+                'exit "${HOOK_EXIT_STATUS:-0}"\n', encoding="utf-8"
+            )
+            hook_path.chmod(0o755)
+        manager = root / "manager"
+        manager.write_text(
+            '#!/usr/bin/env bash\n'
+            'printf "manager:%s:%s\\n" "$*" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
+            'if [[ -n "${BLOCK_MARKER:-}" ]]; then touch "$BLOCK_MARKER"; sleep "${BLOCK_SECONDS:-2}"; fi\n'
+            'if [[ "${RUN_NESTED_COVERAGE:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
+            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --check-project-files --nested\n'
+            'fi\n'
+            'if [[ "${MANAGER_REPORT_BEFORE_FAIL:-0}" == 1 && "${MANAGER_EXIT_STATUS:-0}" != 0 ]]; then printf "partial-report\\n" > "$RS_INFRA_PROJECT_ROOT/coverage.json"; fi\n'
+            'exit "${MANAGER_EXIT_STATUS:-0}"\n', encoding="utf-8"
+        )
+        manager.chmod(0o755)
+        call_log = root / "calls.log"
+        env = os.environ.copy()
+        env.update({
+            "RS_INFRA_PROJECT_ROOT": str(project),
+            "RS_INFRA_SHARED_ROOT": str(shared),
+            "RS_INFRA_TOOLS_BIN": str(manager),
+            "RS_INFRA_CACHE_DIR": str(root / "cache"),
+            "CALL_LOG": str(call_log),
+        })
+        return project, env, call_log
+
+    def run_coverage_entry(self, project: Path, env: dict[str, str], entrypoint: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(project / ".infra/bootstrap.sh"), f".infra/bin/{entrypoint}.sh", *args],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+
+    def test_coverage_flag_is_consumed_and_direct_transaction_runs_hook_under_lock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-hook-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root)
+            old_report = project / "coverage.json"
+            old_report.write_text("old-report\n", encoding="utf-8")
+            result = self.run_coverage_entry(project, env, "coverage", "--check-project-files", "--custom")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(old_report.read_text(encoding="utf-8"), "fresh-report\n")
+            calls = call_log.read_text(encoding="utf-8").splitlines()
+            manager_call = next(line for line in calls if line.startswith("manager:"))
+            self.assertIn("--custom", manager_call)
+            self.assertNotIn("--check-project-files", manager_call)
+            self.assertTrue(all(line.endswith(":locked") for line in calls if line.startswith(("manager:", "report:", "hook:"))))
+            self.assertTrue(any(line.startswith(f"hook:{old_report}:") for line in calls))
+            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+
+    def test_coverage_lock_conflict_preserves_report_and_blocks_collection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-conflict-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root)
+            report = project / "coverage.json"
+            report.write_text("keep-me\n", encoding="utf-8")
+            lock = project / "target/infra/coverage-run.lock"
+            lock.mkdir(parents=True)
+            (lock / "pid").write_text("99999999\n", encoding="utf-8")
+            result = self.run_coverage_entry(project, env, "coverage", "--check-project-files")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(lock), result.stderr)
+            self.assertEqual(report.read_text(encoding="utf-8"), "keep-me\n")
+            self.assertFalse(call_log.exists())
+            self.assertTrue(lock.is_dir())
+
+    def test_coverage_transaction_restores_old_report_before_output_and_keeps_new_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-recovery-") as temp:
+            root = Path(temp)
+            project, env, _ = self.make_coverage_fixture(root)
+            report = project / "coverage.json"
+            report.write_text("old-report\n", encoding="utf-8")
+            failed_collection = self.run_coverage_entry(project, env | {"MANAGER_EXIT_STATUS": "23"}, "coverage")
+            self.assertEqual(failed_collection.returncode, 23, failed_collection.stdout + failed_collection.stderr)
+            self.assertEqual(report.read_text(encoding="utf-8"), "old-report\n")
+            failed_generation = self.run_coverage_entry(project, env | {"REPORT_FAIL": "31"}, "coverage")
+            self.assertEqual(failed_generation.returncode, 31, failed_generation.stdout + failed_generation.stderr)
+            self.assertEqual(report.read_text(encoding="utf-8"), "old-report\n")
+            failed_collection_with_output = self.run_coverage_entry(
+                project, env | {"MANAGER_EXIT_STATUS": "23", "MANAGER_REPORT_BEFORE_FAIL": "1"}, "coverage"
+            )
+            self.assertEqual(failed_collection_with_output.returncode, 23, failed_collection_with_output.stdout + failed_collection_with_output.stderr)
+            self.assertEqual(report.read_text(encoding="utf-8"), "partial-report\n")
+            failed_hook = self.run_coverage_entry(project, env | {"HOOK_EXIT_STATUS": "17"}, "coverage", "--check-project-files")
+            self.assertEqual(failed_hook.returncode, 17, failed_hook.stdout + failed_hook.stderr)
+            self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
+            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+
+    def test_coverage_without_project_hook_still_collects_and_hook_option_requires_executable_hook(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-no-hook-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root, hook=False)
+            result = self.run_coverage_entry(project, env, "coverage", "--plain")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((project / "coverage.json").read_text(encoding="utf-8"), "fresh-report\n")
+            self.assertFalse(any(line.startswith("hook:") for line in call_log.read_text(encoding="utf-8").splitlines()))
+            call_log.unlink()
+            missing_hook = self.run_coverage_entry(project, env, "coverage", "--check-project-files")
+            self.assertEqual(missing_hook.returncode, 2)
+            self.assertIn("requires executable project hook", missing_hook.stderr)
+            self.assertFalse(call_log.exists())
+
+    def test_ci_check_holds_transaction_for_nested_coverage_hook_and_competitors_fail_fast(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-ci-coverage-lock-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root)
+            env["RUN_NESTED_COVERAGE"] = "1"
+            ci = self.run_coverage_entry(project, env, "ci-check", "--dry-run")
+            self.assertEqual(ci.returncode, 0, ci.stdout + ci.stderr)
+            lines = call_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(line.startswith("manager:") and "rs-infra-ci" in line and line.endswith(":locked") for line in lines))
+            self.assertTrue(any(line.startswith("hook:") and line.endswith(":locked") for line in lines))
+            self.assertIn("cleanup:0", lines)
+            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+
+            call_log.unlink()
+            failed_ci = self.run_coverage_entry(project, env | {"MANAGER_EXIT_STATUS": "23"}, "ci-check")
+            self.assertEqual(failed_ci.returncode, 23, failed_ci.stdout + failed_ci.stderr)
+            self.assertIn("cleanup:23", call_log.read_text(encoding="utf-8").splitlines())
+            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+
+            call_log.unlink()
+            report = project / "coverage.json"
+            report.write_text("unchanged\n", encoding="utf-8")
+            lock = project / "target/infra/coverage-run.lock"
+            lock.mkdir(parents=True)
+            blocked_ci = self.run_coverage_entry(project, env, "ci-check")
+            self.assertNotEqual(blocked_ci.returncode, 0)
+            self.assertIn(str(lock), blocked_ci.stderr)
+            self.assertEqual(report.read_text(encoding="utf-8"), "unchanged\n")
+            self.assertFalse(call_log.exists())
+
+    def test_normal_ci_competing_with_coverage_does_not_change_the_report(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-ci-race-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root)
+            marker = root / "collector-entered"
+            env.update(BLOCK_MARKER=str(marker), BLOCK_SECONDS="2")
+            collector = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            deadline = time.time() + 5
+            while time.time() < deadline and not marker.exists():
+                time.sleep(0.02)
+            self.assertTrue(marker.exists(), "coverage collector did not enter its critical section")
+            competing_ci = self.run_coverage_entry(project, env, "ci-check")
+            self.assertNotEqual(competing_ci.returncode, 0)
+            self.assertIn("coverage is already running", competing_ci.stderr)
+            self.assertFalse(any(line.startswith("manager:") and "rs-infra-ci" in line for line in call_log.read_text(encoding="utf-8").splitlines()))
+            stdout, stderr = collector.communicate(timeout=10)
+            self.assertEqual(collector.returncode, 0, stdout + stderr)
+
+    def test_interrupted_coverage_preserves_lock_and_prior_report_backup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-interrupt-") as temp:
+            root = Path(temp)
+            project, env, _ = self.make_coverage_fixture(root)
+            marker = root / "collector-entered"
+            env.update(BLOCK_MARKER=str(marker), BLOCK_SECONDS="2")
+            report = project / "coverage.json"
+            report.write_text("old-report\n", encoding="utf-8")
+            process = subprocess.Popen(
+                ["bash", str(project / ".infra/bootstrap.sh"), ".infra/bin/coverage.sh"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            deadline = time.time() + 5
+            while time.time() < deadline and not marker.exists():
+                time.sleep(0.02)
+            self.assertTrue(marker.exists(), "coverage collector did not enter its critical section")
+            process.send_signal(signal_module.SIGTERM)
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 143, stdout + stderr)
+            lock = project / "target/infra/coverage-run.lock"
+            self.assertTrue(lock.is_dir(), stderr)
+            self.assertEqual((lock / "pid").read_text(encoding="utf-8").strip(), str(process.pid))
+            backup = Path((lock / "backup-path").read_text(encoding="utf-8").strip())
+            self.assertEqual(backup.read_text(encoding="utf-8"), "old-report\n")
+            self.assertEqual(backup.parent.parent, project)
+            self.assertFalse(report.exists())
+            self.assertIn("preserving coverage lock", stderr)
+
+    def test_pinned_manager_prepares_four_repositories_cold_and_warm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-pin-") as temp:
+            root = Path(temp)
+            env, pin_revision, main_revision, repos = self.make_git_pin_fixture(root)
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            injected = root / "injected-manager"
+            (injected / ".infra/lib").mkdir(parents=True)
+            fake_helper = injected / ".infra/lib/prepare-local-path-dependencies.sh"
+            fake_helper.write_text('#!/usr/bin/env bash\nprintf "injected\\n" >> "$HELPER_REVISION_LOG"\n', encoding="utf-8")
+            fake_helper.chmod(0o755)
+            fake_bin = root / "injected-tools"
+            fake_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            env.update(RS_INFRA_SHARED_ROOT=str(injected), RS_INFRA_TOOLS_BIN=str(fake_bin))
+
+            cold = self.run_git_pin_prepare(env)
+            self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+            warm = self.run_git_pin_prepare(env)
+            self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
+
+            self.assertEqual(
+                (root / "helper-revisions.log").read_text(encoding="utf-8").splitlines(),
+                [pin_revision, pin_revision],
+            )
+            git_log = (root / "git.log").read_text(encoding="utf-8")
+            self.assertNotIn("ls-remote", git_log)
+            self.assertNotIn("injected", (root / "helper-revisions.log").read_text(encoding="utf-8"))
+            self.assertNotEqual(pin_revision, main_revision)
+            for name, (_, revision) in repos.items():
+                checkout = root / "deps" / name
+                self.assertEqual(subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip(), revision)
+                self.assertEqual(subprocess.check_output(["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all"], text=True), "")
+            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+
+    def test_missing_pinned_manager_object_and_locked_missing_path_fail_without_main_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-missing-") as temp:
+            root = Path(temp)
+            env, _, _, _ = self.make_git_pin_fixture(root)
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            table = project / ".infra/ci/local-path-dependencies.tsv"
+            rows = table.read_text(encoding="utf-8").splitlines()
+            fields = rows[0].split("\t")
+            fields[2] = "f" * 40
+            rows[0] = "\t".join(fields)
+            table.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            result = self.run_git_pin_prepare(env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("fetch rs-infra-tools revision", result.stderr)
+            git_log = (root / "git.log").read_text(encoding="utf-8") if (root / "git.log").exists() else ""
+            self.assertNotIn("ls-remote", git_log)
+            self.assertFalse((project.parent / "deps/rs-infra-tools").exists())
+
+        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-locked-missing-") as temp:
+            root = Path(temp)
+            env, pin_revision, _, _ = self.make_git_pin_fixture(root)
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            result = self.run_git_pin_prepare(env, "--check-locked")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(pin_revision, result.stderr)
+            self.assertIn("locked rs-infra-tools source is missing", result.stderr)
+            self.assertFalse((project / "target").exists())
+
+    def test_real_main_discovery_remains_for_projects_without_a_manager_pin(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-main-") as temp:
+            root = Path(temp)
+            env, _, main_revision, repos = self.make_git_pin_fixture(root, include_pin=False)
+            result = self.run_git_pin_prepare(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("ls-remote", (root / "git.log").read_text(encoding="utf-8"))
+            self.assertEqual((root / "helper-revisions.log").read_text(encoding="utf-8").splitlines(), [main_revision])
+            for name in ("rs-infra-ci", "rs-infra-coverage", "rs-infra-style"):
+                self.assertEqual(
+                    subprocess.check_output(
+                        ["git", "-C", str(root / "deps" / name), "rev-parse", "HEAD"], text=True
+                    ).strip(),
+                    repos[name][1],
+                )
+            self.assertFalse((root / "deps/rs-infra-tools").exists())
+
+    def test_unpinned_legacy_shared_manager_injection_remains_available(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-legacy-shared-manager-") as temp:
+            root = Path(temp)
+            env, _, _, _ = self.make_git_pin_fixture(root, include_pin=False)
+            injected = root / "injected-manager"
+            (injected / ".infra/lib").mkdir(parents=True)
+            helper = injected / ".infra/lib/prepare-local-path-dependencies.sh"
+            helper.write_text('#!/usr/bin/env bash\nprintf "injected\\n" >> "$HELPER_REVISION_LOG"\n', encoding="utf-8")
+            helper.chmod(0o755)
+            manager_bin = root / "injected-tools"
+            manager_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            manager_bin.chmod(0o755)
+            env.update(RS_INFRA_SHARED_ROOT=str(injected), RS_INFRA_TOOLS_BIN=str(manager_bin))
+            result = self.run_git_pin_prepare(env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((root / "helper-revisions.log").read_text(encoding="utf-8").splitlines(), ["injected"])
+            git_log = (root / "git.log").read_text(encoding="utf-8") if (root / "git.log").exists() else ""
+            self.assertNotIn("ls-remote", git_log)
+
+    def test_non_prepare_entry_rejects_missing_pinned_manager_without_main_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-manager-missing-entry-") as temp:
+            root = Path(temp)
+            env, pin_revision, _, _ = self.make_git_pin_fixture(root)
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            result = subprocess.run(
+                ["bash", str(BOOTSTRAP), ".infra/bin/infra-tool.sh"],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(pin_revision, result.stderr)
+            self.assertIn("run .infra/bin/prepare-local-path-dependencies.sh first", result.stderr)
+            self.assertFalse((project / "target").exists())
+            git_log = (root / "git.log").read_text(encoding="utf-8") if (root / "git.log").exists() else ""
+            self.assertNotIn("ls-remote", git_log)
+
+    def test_nonignored_hidden_dependency_file_fails_on_cold_and_warm_pinned_prepare(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-real-manager-dirty-hidden-") as temp:
+            root = Path(temp)
+            env, pin_revision, _, _ = self.make_git_pin_fixture(root)
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            table = project / ".infra/ci/local-path-dependencies.tsv"
+            pinned_row, *other_rows = table.read_text(encoding="utf-8").splitlines()
+            table.write_text("\n".join(other_rows) + "\n", encoding="utf-8")
+
+            dirty = root / "deps/rs-infra-ci"
+            dirty.parent.mkdir(parents=True)
+            remote_url = "https://github.com/qubit-ltd/rs-infra-ci.git"
+            subprocess.run([shutil.which("git") or "git", "clone", remote_url, str(dirty)], env=env,
+                           capture_output=True, text=True, check=True, timeout=10)
+            hidden = dirty / ".not-ignored-fixture"
+            hidden.write_text("dirty", encoding="utf-8")
+
+            injected = root / "old-shared-manager"
+            (injected / ".infra/lib").mkdir(parents=True)
+            old_helper_log = root / "old-helper.log"
+            old_helper = injected / ".infra/lib/prepare-local-path-dependencies.sh"
+            old_helper.write_text(
+                '#!/usr/bin/env bash\nprintf "accepted\\n" >> "$OLD_HELPER_LOG"\n', encoding="utf-8"
+            )
+            old_helper.chmod(0o755)
+            old_tools = root / "old-tools"
+            old_tools.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            old_tools.chmod(0o755)
+            env.update(RS_INFRA_SHARED_ROOT=str(injected), RS_INFRA_TOOLS_BIN=str(old_tools), OLD_HELPER_LOG=str(old_helper_log))
+
+            old_candidate = self.run_git_pin_prepare(env)
+            self.assertEqual(old_candidate.returncode, 0, old_candidate.stdout + old_candidate.stderr)
+            self.assertEqual(old_helper_log.read_text(encoding="utf-8").splitlines(), ["accepted"])
+            self.assertFalse((root / "helper-revisions.log").exists())
+
+            table.write_text("\n".join([pinned_row, *other_rows]) + "\n", encoding="utf-8")
+            first = self.run_git_pin_prepare(env)
+            self.assertNotEqual(first.returncode, 0)
+            self.assertIn("dirty", first.stderr)
+            second = self.run_git_pin_prepare(env)
+            self.assertNotEqual(second.returncode, 0)
+            self.assertIn("dirty", second.stderr)
+            self.assertEqual((root / "helper-revisions.log").read_text(encoding="utf-8").splitlines(), [pin_revision, pin_revision])
+            self.assertEqual(subprocess.check_output([shutil.which("git") or "git", "-C", str(dirty), "status", "--porcelain", "--untracked-files=all"], text=True), "?? .not-ignored-fixture\n")
+
     def test_stable_update_script_initializes_project_without_infra(self) -> None:
         with tempfile.TemporaryDirectory(prefix="stable-update-initialize-") as temp:
             root = Path(temp)

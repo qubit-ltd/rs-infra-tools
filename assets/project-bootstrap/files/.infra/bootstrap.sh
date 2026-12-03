@@ -44,10 +44,13 @@ same_github_repository() {
 
 local_manager_root=
 local_manager_revision=
+local_manager_pin_declared=false
+local_manager_pin_path=
+local_manager_pin_revision=
 resolve_local_manager() {
     local table="$project_root/.infra/ci/local-path-dependencies.tsv"
     [[ -f "$table" ]] || return 1
-    local relative_path source revision line_number=0 found=false
+    local relative_path source revision line_number=0 found=false missing=false
     while IFS=$'\t' read -r relative_path source revision; do
         line_number=$((line_number + 1))
         relative_path=${relative_path%$'\r'}
@@ -68,9 +71,17 @@ resolve_local_manager() {
             return 2
         }
         local candidate="$project_root/$relative_path" git_root actual_source actual_revision actual_status
+        found=true
+        local_manager_pin_declared=true
+        local_manager_pin_path=$candidate
+        local_manager_pin_revision=$revision
+        if [[ ! -e "$candidate" && ! -L "$candidate" ]]; then
+            missing=true
+            continue
+        fi
         [[ -d "$candidate" && ( -d "$candidate/.git" || -f "$candidate/.git" ) ]] || {
-            echo "error: local rs-infra-tools source is missing at $candidate" >&2
-            return 3
+            echo "error: local rs-infra-tools source is not a Git checkout root at $candidate" >&2
+            return 2
         }
         candidate=$(cd "$candidate" && pwd -P) || return 2
         git_root=$(git -C "$candidate" rev-parse --show-toplevel 2>/dev/null) || {
@@ -103,24 +114,34 @@ resolve_local_manager() {
         }
         local_manager_root=$candidate
         local_manager_revision=$revision
-        found=true
     done < "$table"
-    [[ "$found" == true ]]
+    [[ "$found" == true ]] || return 1
+    [[ "$missing" == false ]] || return 3
 }
 
 local_manager_selected=false
+manager_pin_fallback=false
 if resolve_local_manager; then
     local_manager_selected=true
 else
     resolve_status=$?
-    if [[ "$resolve_status" == 3 && "$entrypoint" == ".infra/bin/prepare-local-path-dependencies.sh" ]]; then
-        : # The dependency preparer will stage the exact manager and tool sources.
+    if [[ "$resolve_status" == 3 && "$local_manager_pin_declared" == true && "$entrypoint" == ".infra/bin/prepare-local-path-dependencies.sh" ]]; then
+        for arg in "$@"; do
+            if [[ "$arg" == --check-locked ]]; then
+                echo "error: locked rs-infra-tools source is missing at $local_manager_pin_path (expected $local_manager_pin_revision)" >&2
+                exit 1
+            fi
+        done
+        manager_pin_fallback=true
+    elif [[ "$resolve_status" == 3 && "$local_manager_pin_declared" == true ]]; then
+        echo "error: pinned rs-infra-tools source is missing at $local_manager_pin_path (expected $local_manager_pin_revision); run .infra/bin/prepare-local-path-dependencies.sh first" >&2
+        exit 1
     else
         [[ "$resolve_status" == 1 ]] || exit "$resolve_status"
     fi
 fi
 
-if [[ "$local_manager_selected" == false && -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
+if [[ "$local_manager_pin_declared" == false && "$local_manager_selected" == false && -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
     shared_root=$RS_INFRA_SHARED_ROOT
     manager_bin=$RS_INFRA_TOOLS_BIN
 else
@@ -140,6 +161,9 @@ else
     if [[ "$local_manager_selected" == true ]]; then
         manager_revision=$local_manager_revision
         shared_root=$local_manager_root
+    elif [[ "$manager_pin_fallback" == true ]]; then
+        manager_revision=$local_manager_pin_revision
+        shared_root="$cache_root/sources/rs-infra-tools/$manager_revision"
     else
         manager_revision=$(infra_retry "resolve rs-infra-tools main revision" git ls-remote "$manager_repo" refs/heads/main | awk 'NR == 1 { print $1 }')
         [[ "$manager_revision" =~ ^[0-9a-f]{40}$ ]] || {
@@ -206,11 +230,31 @@ else
     done
 
     if [[ "$local_manager_selected" == false ]]; then
-        if [[ ! -d "$shared_root/.git" ]]; then
+        if [[ ! -e "$shared_root" ]]; then
             mkdir -p "$(dirname "$shared_root")"
             git init "$shared_root" >/dev/null
             git -C "$shared_root" remote add origin "$manager_repo"
+        elif [[ ! -d "$shared_root/.git" ]]; then
+            echo "error: cached rs-infra-tools source is not a Git repository at $shared_root" >&2
+            exit 1
         fi
+        cached_source=$(git -C "$shared_root" remote get-url origin 2>/dev/null) || {
+            echo "error: cannot read cached rs-infra-tools origin at $shared_root" >&2
+            exit 1
+        }
+        same_github_repository "$cached_source" "$manager_repo" || {
+            echo "error: cached rs-infra-tools origin mismatch: expected $manager_repo, got $cached_source" >&2
+            exit 1
+        }
+        cached_status=$(git -C "$shared_root" status --porcelain --untracked-files=all 2>/dev/null) || {
+            echo "error: cannot inspect cached rs-infra-tools checkout at $shared_root" >&2
+            exit 1
+        }
+        [[ -z "$cached_status" ]] || {
+            echo "error: cached rs-infra-tools checkout is dirty at $shared_root:" >&2
+            printf '%s\n' "$cached_status" >&2
+            exit 1
+        }
         if ! git -C "$shared_root" cat-file -e "$manager_revision^{commit}" 2>/dev/null; then
             infra_retry "fetch rs-infra-tools revision" git -C "$shared_root" fetch --force --depth 1 origin "$manager_revision"
         fi
@@ -250,6 +294,135 @@ run_latest() {
     shift
     "$manager_bin" latest --project "$project_root" --tool "$tool" -- "$@"
 }
+
+coverage_check_project_files=false
+coverage_args=()
+if [[ "$entrypoint" == ".infra/bin/coverage.sh" ]]; then
+    for arg in "$@"; do
+        if [[ "$arg" == --check-project-files ]]; then
+            coverage_check_project_files=true
+        else
+            coverage_args+=("$arg")
+        fi
+    done
+fi
+
+coverage_hook="$project_root/.infra/project-coverage-check.local.sh"
+coverage_report="$project_root/coverage.json"
+coverage_lock="$project_root/target/infra/coverage-run.lock"
+coverage_lock_owned=false
+coverage_lock_requested=false
+coverage_backup_dir=
+coverage_backup=
+coverage_preserve_lock=false
+coverage_cleanup_needed=false
+if [[ "$coverage_check_project_files" == true ]]; then
+    [[ -x "$coverage_hook" ]] || {
+        echo "error: --check-project-files requires executable project hook $coverage_hook" >&2
+        exit 2
+    }
+fi
+if [[ "$entrypoint" == ".infra/bin/coverage.sh" ]]; then
+    coverage_lock_requested=true
+elif [[ "$entrypoint" == ".infra/bin/ci-check.sh" && -x "$coverage_hook" ]]; then
+    coverage_lock_requested=true
+    coverage_cleanup_needed=true
+fi
+
+coverage_transaction_finish() {
+    local task_status=$? cleanup_status=0
+    trap - EXIT TERM INT HUP
+    if [[ "$coverage_cleanup_needed" == true ]]; then
+        set +e
+        ( exit "$task_status" )
+        cleanup_build_artifacts
+        cleanup_status=$?
+        set -e
+        if (( task_status == 0 && cleanup_status != 0 )); then
+            task_status=$cleanup_status
+        fi
+    fi
+    if [[ "$coverage_lock_owned" == true ]]; then
+        if [[ -f "$coverage_backup" ]]; then
+            if [[ ! -e "$coverage_report" && ! -L "$coverage_report" ]]; then
+                if ! mv -- "$coverage_backup" "$coverage_report"; then
+                    echo "error: unable to restore prior coverage report; backup: $coverage_backup; lock: $coverage_lock" >&2
+                    task_status=1
+                    coverage_preserve_lock=true
+                fi
+            else
+                rm -f -- "$coverage_backup" || { task_status=1; coverage_preserve_lock=true; }
+            fi
+        fi
+        if [[ -n "$coverage_backup_dir" && -d "$coverage_backup_dir" && "$coverage_preserve_lock" == false ]]; then
+            rmdir "$coverage_backup_dir" || {
+                echo "error: unable to remove coverage backup directory; backup: $coverage_backup_dir; lock: $coverage_lock" >&2
+                task_status=1
+                coverage_preserve_lock=true
+            }
+        fi
+        if [[ -d "$coverage_lock" && "$coverage_preserve_lock" == false ]]; then
+            rm -rf -- "$coverage_lock" || {
+                echo "error: unable to release coverage lock; lock: $coverage_lock" >&2
+                task_status=1
+            }
+        fi
+        if [[ "$coverage_preserve_lock" == true && "$task_status" == 0 ]]; then
+            task_status=1
+        fi
+    fi
+    exit "$task_status"
+}
+
+coverage_transaction_signal() {
+    local signal_name=$1 exit_status=$2
+    trap - EXIT TERM INT HUP
+    trap '' TERM INT HUP
+    echo "error: bootstrap received $signal_name; preserving coverage lock at $coverage_lock and report backup at ${coverage_backup:-<none>}. Confirm this bootstrap and its report-writing child processes have stopped before removing the lock directory and retrying." >&2
+    exit "$exit_status"
+}
+
+if [[ "$coverage_lock_requested" == true ]]; then
+    inherited_owner=${RS_INFRA_COVERAGE_LOCK_OWNER_PID:-}
+    if [[ -n "$inherited_owner" && -d "$coverage_lock" && -f "$coverage_lock/pid" ]] &&
+        [[ "$(cat "$coverage_lock/pid" 2>/dev/null || true)" == "$inherited_owner" ]]; then
+        : # A parent ci-check owns this lock and the report backup.
+    else
+        mkdir -p "$(dirname "$coverage_lock")"
+        if ! mkdir "$coverage_lock" 2>/dev/null; then
+            echo "error: coverage is already running for this project; lock: $coverage_lock" >&2
+            exit 1
+        fi
+        coverage_lock_owned=true
+        if ! printf '%s\n' "$$" > "$coverage_lock/pid"; then
+            echo "error: unable to write coverage lock owner; lock: $coverage_lock" >&2
+            rmdir "$coverage_lock" 2>/dev/null || true
+            exit 1
+        fi
+        trap coverage_transaction_finish EXIT
+        trap 'coverage_transaction_signal TERM 143' TERM
+        trap 'coverage_transaction_signal INT 130' INT
+        trap 'coverage_transaction_signal HUP 129' HUP
+        export RS_INFRA_COVERAGE_LOCK_OWNER_PID=$$
+        if [[ -f "$coverage_report" || -L "$coverage_report" ]]; then
+            coverage_backup_dir=$(mktemp -d "$project_root/.coverage-run.XXXXXX") || {
+                echo "error: unable to create same-filesystem coverage report backup directory under $project_root" >&2
+                exit 1
+            }
+            coverage_backup="$coverage_backup_dir/coverage.json.before"
+            if ! printf '%s\n' "$coverage_backup" > "$coverage_lock/backup-path"; then
+                echo "error: unable to record coverage report backup location; lock: $coverage_lock" >&2
+                rmdir "$coverage_backup_dir" 2>/dev/null || true
+                coverage_backup_dir=
+                exit 1
+            fi
+            if ! mv -- "$coverage_report" "$coverage_backup"; then
+                echo "error: unable to preserve prior coverage report; report: $coverage_report; lock: $coverage_lock" >&2
+                exit 1
+            fi
+        fi
+    fi
+fi
 
 case "$entrypoint" in
     .infra/bin/bootstrap-update.sh)
@@ -295,14 +468,24 @@ case "$entrypoint" in
         fi
         ;;
     .infra/bin/ci-check.sh)
+        if [[ "$coverage_lock_requested" == true ]]; then
+            export RS_INFRA_CLEANUP_OWNER_PID=$$
+        fi
         source "$shared_root/.infra/lib/cleanup-build-artifacts.sh"
         prepare_dependencies
         run_latest rs-infra-ci --project "$project_root" "$@" check
         ;;
     .infra/bin/coverage.sh)
         prepare_dependencies
-        run_latest rs-infra-coverage --project "$project_root" collect "$@"
+        run_latest rs-infra-coverage --project "$project_root" collect "${coverage_args[@]}"
         "$shared_root/.infra/lib/coverage-report.sh"
+        if [[ "$coverage_check_project_files" == true ]]; then
+            [[ -f "$coverage_report" ]] || {
+                echo "error: coverage report was not generated at $coverage_report" >&2
+                exit 1
+            }
+            "$coverage_hook" "$coverage_report"
+        fi
         ;;
     .infra/bin/dependency-update.sh)
         prepare_dependencies
