@@ -81,7 +81,7 @@ validate_existing_checkout() {
         echo "error: dependency '$relative_path' HEAD mismatch: actual $actual_revision; expected $expected_revision" >&2
         return 1
     fi
-    if actual_status=$(git -C "$target" status --porcelain 2>&1); then
+    if actual_status=$(git -C "$target" status --porcelain --untracked-files=all 2>&1); then
         :
     else
         local status_exit=$?
@@ -162,7 +162,7 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
         echo "error: staged dependency '$relative_path' HEAD mismatch: actual $actual_revision; expected $revision" >&2
         exit 1
     fi
-    if actual_status=$(git -C "$checkout" status --porcelain 2>&1); then
+    if actual_status=$(git -C "$checkout" status --porcelain --untracked-files=all 2>&1); then
         :
     else
         status_exit=$?

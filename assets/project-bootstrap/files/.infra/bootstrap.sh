@@ -27,6 +27,7 @@ github_repository_path() {
     case "$source" in
         https://github.com/*) path=${source#https://github.com/} ;;
         git@github.com:*) path=${source#git@github.com:} ;;
+        ssh://git@github.com/*) path=${source#ssh://git@github.com/} ;;
         *) return 1 ;;
     esac
     path=${path%.git}

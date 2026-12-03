@@ -742,23 +742,28 @@ class BootstrapDispatchTests(unittest.TestCase):
             )
             target = root / "assigned-target"
             env["CARGO_TARGET_DIR"] = str(target)
-            env["FAKE_MANAGER_SOURCE"] = "git@github.com:qubit-ltd/rs-infra-tools.git"
-
-            result = self.run_bootstrap(bootstrap, env)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            git_log = (root / "cache" / "git.log").read_text(encoding="utf-8")
-            self.assertIn("remote get-url origin", git_log)
-            self.assertIn("status --porcelain --untracked-files=all", git_log)
-            self.assertNotIn("ls-remote", git_log)
-            self.assertNotIn(" fetch ", git_log)
-            self.assertNotIn(" checkout ", git_log)
-            cargo_lines = (root / "cache" / "cargo.log").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(cargo_lines), 2)
-            self.assertTrue(all(line.split("|")[1] == str(target) for line in cargo_lines))
-            self.assertEqual(
-                (root / "cache" / "downstream-env.log").read_text(encoding="utf-8").splitlines(),
-                [""],
-            )
+            for index, source in enumerate((
+                "https://github.com/qubit-ltd/rs-infra-tools.git",
+                "git@github.com:qubit-ltd/rs-infra-tools.git",
+                "ssh://git@github.com/qubit-ltd/rs-infra-tools.git",
+            )):
+                with self.subTest(source=source):
+                    env["FAKE_MANAGER_SOURCE"] = source
+                    result = self.run_bootstrap(bootstrap, env)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    git_log = (root / "cache" / "git.log").read_text(encoding="utf-8")
+                    self.assertIn("remote get-url origin", git_log)
+                    self.assertIn("status --porcelain --untracked-files=all", git_log)
+                    self.assertNotIn("ls-remote", git_log)
+                    self.assertNotIn(" fetch ", git_log)
+                    self.assertNotIn(" checkout ", git_log)
+                    cargo_lines = (root / "cache" / "cargo.log").read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(cargo_lines), 2)
+                    self.assertTrue(all(line.split("|")[1] == str(target) for line in cargo_lines))
+                    self.assertEqual(
+                        (root / "cache" / "downstream-env.log").read_text(encoding="utf-8").splitlines(),
+                        [""] * (index + 1),
+                    )
 
     def test_bootstrap_rejects_dirty_or_mismatched_local_manager_checkout(self) -> None:
         bootstrap = REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh"

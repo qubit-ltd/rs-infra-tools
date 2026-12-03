@@ -139,6 +139,95 @@ fn test_existing_checkout_is_validated_in_prepare_and_locked_modes() {
 }
 
 #[test]
+fn test_real_git_hidden_untracked_files_are_rejected_for_existing_checkout() {
+    let directory = tempdir().expect("temporary directory");
+    let project = directory.path().join("project");
+    let checkout = directory.path().join("dependency");
+    let global_config = directory.path().join("gitconfig");
+    fs::create_dir_all(project.join(".infra/ci")).unwrap();
+    fs::create_dir_all(&checkout).unwrap();
+    fs::write(&global_config, "[status]\n\tshowUntrackedFiles = no\n").unwrap();
+    git(&checkout, &["init"]);
+    git(&checkout, &["config", "user.email", "test@example.invalid"]);
+    git(&checkout, &["config", "user.name", "Test"]);
+    fs::write(checkout.join("tracked.txt"), "preserve\n").unwrap();
+    git(&checkout, &["add", "tracked.txt"]);
+    git(&checkout, &["commit", "-m", "fixture"]);
+    let head = git_output(&checkout, &["rev-parse", "HEAD"]);
+    git(&checkout, &["remote", "add", "origin", "/mock/dependency.git"]);
+    git(&checkout, &["config", "status.showUntrackedFiles", "no"]);
+    write_config(&project, "../dependency", "/mock/dependency.git", &head);
+
+    let script = helper_script();
+    for mode in ["prepare", "--check-locked"] {
+        let clean = run_real_git_helper(&script, &project, &global_config, mode);
+        assert!(clean.status.success(), "{mode}: {}", String::from_utf8_lossy(&clean.stderr));
+
+        fs::write(checkout.join("hidden marker.txt"), "keep me\n").unwrap();
+        let dirty = run_real_git_helper(&script, &project, &global_config, mode);
+        let stderr = String::from_utf8_lossy(&dirty.stderr);
+        assert!(!dirty.status.success(), "{mode} accepted hidden untracked file");
+        assert!(stderr.contains("dirty"), "{mode}: {stderr}");
+        assert!(stderr.contains("hidden marker.txt"), "{mode}: {stderr}");
+        assert_eq!(git_output(&checkout, &["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read_to_string(checkout.join("hidden marker.txt")).unwrap(), "keep me\n");
+        assert_eq!(fs::read_to_string(checkout.join("tracked.txt")).unwrap(), "preserve\n");
+        fs::remove_file(checkout.join("hidden marker.txt")).unwrap();
+    }
+}
+
+#[test]
+fn test_real_git_hidden_untracked_file_in_staging_is_not_published() {
+    let directory = tempdir().expect("temporary directory");
+    let project = directory.path().join("project");
+    let source = directory.path().join("source");
+    let bin = directory.path().join("bin");
+    let global_config = directory.path().join("gitconfig");
+    fs::create_dir_all(project.join(".infra/ci")).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(&global_config, "[status]\n\tshowUntrackedFiles = no\n").unwrap();
+    git(&source, &["init"]);
+    git(&source, &["config", "user.email", "test@example.invalid"]);
+    git(&source, &["config", "user.name", "Test"]);
+    fs::write(source.join("tracked.txt"), "source\n").unwrap();
+    git(&source, &["add", "tracked.txt"]);
+    git(&source, &["commit", "-m", "fixture"]);
+    let head = git_output(&source, &["rev-parse", "HEAD"]);
+    write_config(&project, "../dependency", source.to_str().unwrap(), &head);
+    let real_git = Command::new("which").arg("git").output().unwrap();
+    assert!(real_git.status.success());
+    let real_git = String::from_utf8(real_git.stdout).unwrap().trim().to_owned();
+    let wrapper = format!(
+        "#!/usr/bin/env bash\n'{}' \"$@\"\nstatus=$?\nif [[ $status -eq 0 && \" $* \" == *' checkout --detach FETCH_HEAD '* ]]; then\n  for arg in \"$@\"; do previous=${{current:-}}; current=$arg; [[ $previous == -C ]] && checkout=$arg; done\n  printf 'hidden staging marker\\n' > \"$checkout/hidden-staging.txt\"\nfi\nexit $status\n",
+        real_git
+    );
+    write_executable(&bin.join("git"), &wrapper);
+
+    let output = Command::new("bash")
+        .arg(helper_script())
+        .env("PATH", prepend_path(&bin))
+        .env("GIT_CONFIG_GLOBAL", &global_config)
+        .env("RS_INFRA_PROJECT_ROOT", &project)
+        .env("RS_INFRA_SHARED_ROOT", env!("CARGO_MANIFEST_DIR"))
+        .env("RS_INFRA_CLEANUP_OWNER_PID", "test")
+        .env("RS_INFRA_NETWORK_MAX_ATTEMPTS", "1")
+        .output()
+        .expect("run staging preparation helper");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "staging accepted hidden untracked file");
+    assert!(stderr.contains("staged dependency '../dependency' is dirty"), "{stderr}");
+    assert!(stderr.contains("hidden-staging.txt"), "{stderr}");
+    assert!(!directory.path().join("dependency").exists());
+    assert_no_staging_artifacts(directory.path(), "dependency");
+
+    fs::remove_file(bin.join("git")).unwrap();
+    let clean = run_real_git_helper(&helper_script(), &project, &global_config, "prepare");
+    assert!(clean.status.success(), "clean staging: {}", String::from_utf8_lossy(&clean.stderr));
+    assert!(directory.path().join("dependency/tracked.txt").exists());
+}
+
+#[test]
 fn test_fetch_failure_cleans_staging_and_a_later_run_succeeds() {
     let directory = tempdir().expect("temporary directory");
     let project = directory.path().join("project");
@@ -461,6 +550,47 @@ fn test_two_helpers_racing_to_publish_have_one_winner() {
 
 fn helper_script() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(".infra/lib/prepare-local-path-dependencies.sh")
+}
+
+fn git(directory: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .output()
+        .expect("run git fixture command");
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn git_output(directory: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .output()
+        .expect("run git fixture command");
+    assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn run_real_git_helper(
+    script: &Path,
+    project: &Path,
+    global_config: &Path,
+    mode: &str,
+) -> std::process::Output {
+    let mut command = Command::new("bash");
+    command
+        .arg(script)
+        .env("GIT_CONFIG_GLOBAL", global_config)
+        .env("RS_INFRA_PROJECT_ROOT", project)
+        .env("RS_INFRA_SHARED_ROOT", env!("CARGO_MANIFEST_DIR"))
+        .env("RS_INFRA_CLEANUP_OWNER_PID", "test")
+        .env("RS_INFRA_NETWORK_MAX_ATTEMPTS", "1");
+    if mode != "prepare" {
+        command.arg(mode);
+    }
+    command.output().expect("run helper with real git")
 }
 
 fn write_config(project: &Path, relative_path: &str, source: &str, revision: &str) {
