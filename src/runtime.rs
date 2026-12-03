@@ -324,12 +324,7 @@ fn resolve_main(tool: Tool) -> Result<String> {
 /// - `revision`: immutable Git revision to build.
 /// - `source_dir`: cached source checkout for that revision.
 /// - `tool_cache`: cache directory for the executable and build artifacts.
-fn ensure_built(
-    tool: Tool,
-    revision: &str,
-    source_dir: &Path,
-    tool_cache: &Path,
-) -> Result<PathBuf> {
+fn ensure_built(tool: Tool, revision: &str, source_dir: &Path, tool_cache: &Path) -> Result<PathBuf> {
     let executable = tool_cache.join("bin").join(executable_file_name(tool.name));
     if executable.is_file() {
         return Ok(executable);

@@ -317,7 +317,13 @@ fn test_latest_and_prewarm_ignore_legacy_ci_pins() {
     .unwrap();
 
     let output = fixture
-        .command(&["latest", "--project", project.to_str().unwrap(), "--tool", "rs-infra-ci"])
+        .command(&[
+            "latest",
+            "--project",
+            project.to_str().unwrap(),
+            "--tool",
+            "rs-infra-ci",
+        ])
         .env("RS_INFRA_SHARED_ROOT", fixture.manager())
         .env("CARGO_TARGET_DIR", &assigned_target)
         .output()
