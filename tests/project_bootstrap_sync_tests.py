@@ -84,6 +84,37 @@ class ProjectBootstrapSyncTests(unittest.TestCase):
             "--package-root", str(self.package), *args,
         ], input=input_text, text=True, capture_output=True)
 
+    def test_update_removes_unmanaged_path_dependency_table_and_deprecated_profile(self) -> None:
+        upstream = sync.load_manifest(PACKAGE)
+        manifest_path = self.package / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["removed_targets"] = upstream.get("removed_targets", [])
+        manifest["deprecated_profiles"] = upstream.get("deprecated_profiles", [])
+        manifest["profiles"] = {
+            name: entries for name, entries in upstream["profiles"].items()
+            if name == "local-path-dependencies-default"
+        }
+        for entry in manifest["profiles"].get("local-path-dependencies-default", []):
+            source = self.package / entry["source"]
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text("# legacy table")
+        manifest_path.write_text(json.dumps(manifest))
+
+        table = self.project / ".infra/ci/local-path-dependencies.tsv"
+        table.parent.mkdir(parents=True)
+        table.write_text("../rs-dependency\tcustom-source\told-pin\n")
+        selection = self.project / ".infra/bootstrap-update.toml"
+        selection.write_text('profiles = ["local-path-dependencies-default"]\n')
+
+        preview = self.run_sync("--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertTrue(table.exists())
+        updated = self.run_sync()
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        self.assertFalse(table.exists())
+        self.assertNotIn("local-path-dependencies-default", selection.read_text())
+        self.assertEqual(self.run_sync().returncode, 0)
+
     def test_default_update_is_noninteractive(self) -> None:
         result = self.run_sync()
         self.assertEqual(result.returncode, 0, result.stderr)

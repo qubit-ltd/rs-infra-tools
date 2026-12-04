@@ -15,10 +15,10 @@ chmod +x update-infra.sh
 新项目需要默认 CI 配置时，先完成上面的初始化，再在 `.infra/bootstrap-update.toml` 中加入下面一行，然后再运行一次 `./update-infra.sh`。已有该文件的项目按需调整现有的 `profiles` 数组。
 
 ```toml
-profiles = ["ci-default", "cargo-matrix-default", "local-path-dependencies-default", "pages-default"]
+profiles = ["ci-default", "cargo-matrix-default", "pages-default"]
 ```
 
-这四项分别生成 `.infra/ci/ci.toml`、`.infra/ci/cargo-matrix.json`、`.infra/ci/local-path-dependencies.tsv` 和 `.infra/pages/pages.json`。启用的模板由上游管理。要定制某个文件，先移除对应 profile，再编辑文件并运行更新，刷新快照。例如 `rs-atomic` 自行维护 `ci.toml`，其余三份沿用模板。将 `update-infra.sh`、受管快照和项目所需的 `.infra/` 文件提交到 Git，保留脚本的可执行权限。
+这三项分别生成 `.infra/ci/ci.toml`、`.infra/ci/cargo-matrix.json` 和 `.infra/pages/pages.json`。启用的模板由上游管理。要定制某个文件，先移除对应 profile，再编辑文件并运行更新，刷新快照。例如 `rs-atomic` 自行维护 `ci.toml`，其余两份沿用模板。将 `update-infra.sh`、受管快照和项目所需的 `.infra/` 文件提交到 Git，保留脚本的可执行权限。
 
 平时改完代码，先执行对齐，再跑检查。
 
@@ -57,7 +57,14 @@ jobs:
 共享工作流会先检查提交的基础设施快照，然后按 job 运行依赖基线、构建与验证、feature 矩阵、覆盖率及 Pages 等步骤。GitHub 上的 job 和平台由共享工作流及其 `with:` 输入控制。本地 `ci.toml` 用于编排器的本地检查，不能用它关闭共享工作流的独立 job。
 
 - **项目差异**可以通过 `jobs.rust-ci.with` 配置。例如 `rs-datatype` 设置 `fuzz-max-len: "16384"`。平台矩阵可以用 `verify-os: '["ubuntu-latest", "windows-latest", "macos-latest"]'`。已有项目专用 job 可以和 `rust-ci` 一起保留。
-- **本地路径依赖**仅在项目需要把其他源码 checkout 到指定路径时写入 `.infra/ci/local-path-dependencies.tsv`。三列以 Tab 分隔，依次为相对路径、Git 仓库 URL、固定提交 SHA。例如 `rs-local-files` 指定了 `../rs-operation` 的仓库与固定提交。基础设施工具直接跟随各官方仓库的 `main`，旧工具条目可移除。
+- **本地路径依赖**由 `Cargo.toml` 的 `path` 指定。依赖准备需要 Python 3.11+。已有目录直接使用。缺少目录时，`../rs-operation` 这样的仓库根路径默认从 `https://github.com/qubit-ltd/rs-operation.git` 的远端默认分支检出。仓库位于其他位置时，在工作区清单中声明实际地址。
+
+  ```toml
+  [workspace.metadata.rs-infra.path-dependencies]
+  "../rs-operation" = { git = "https://github.com/example/rs-operation.git" }
+  ```
+
+  运行 `./update-infra.sh` 会清理旧的本地路径依赖表和对应 profile。
 - **GitHub Pages** 的模板默认 `deploy: true`。需要发布时，在仓库 **Settings → Pages → Build and deployment** 将 **Source** 设为 **GitHub Actions**。只需要 CI 检查时，移除 `pages-default` profile 并将 `.infra/pages/pages.json` 中的 `deploy` 改为 `false`，保留该文件供工作流读取。[GitHub Pages 发布源设置](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
 
 ## 3. 其他脚本
@@ -71,7 +78,7 @@ jobs:
 | `.infra/bin/coverage.sh` | 收集测试覆盖率，按项目设置检查阈值，生成 HTML、LCOV 和 CI 摘要等报告。 |
 | `.infra/bin/dependency-update.sh --check` | 检查直接依赖声明和解析版本是否符合组织基线。去掉 `--check` 会先同步直接依赖声明，再检查。 |
 | `.infra/bin/cargo-update.sh` | 对项目及适用的嵌套 Cargo 项目运行 `cargo update`，更新 Cargo 解析出来的锁定版本。 |
-| `.infra/bin/prepare-local-path-dependencies.sh` | 按 TSV 准备缺少的本地 Git 路径依赖。日常运行对齐、CI 检查或覆盖率时会先调用准备逻辑。 |
+| `.infra/bin/prepare-local-path-dependencies.sh` | 从 Cargo 清单准备缺少的源码路径依赖。日常运行对齐、CI 检查或覆盖率时会先调用准备逻辑。 |
 | `.infra/bin/project-ci-check.sh` | 转调项目可执行的 `.infra/project-ci-check.local.sh`，适合放项目专用检查。 |
 | `.infra/bin/infra-tool.sh` | 直接调用某个基础设施工具，例如 `./.infra/bin/infra-tool.sh rs-infra-platform --project . check`。 |
 | `.infra/bin/bootstrap-update.sh` | 已初始化项目的底层更新入口。日常用根目录的 `./update-infra.sh`。 |

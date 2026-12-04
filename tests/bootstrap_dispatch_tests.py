@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -1516,6 +1517,36 @@ class BootstrapDispatchTests(unittest.TestCase):
                         self.assertEqual(prewarm_log.read_text().splitlines(), [
                             "prewarm", "--project", str(project),
                         ])
+
+    def test_installed_updater_installs_latest_package_and_removes_legacy_path_table(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-retire-path-table-") as temp:
+            root = Path(temp)
+            env, revision, _ = self.make_bootstrap_fixture(root, BOOTSTRAP)
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            shared = Path(env["RS_INFRA_CACHE_DIR"]) / "rs-infra/sources/rs-infra-tools" / revision
+            package = shared / "assets/project-bootstrap"
+            (shared / ".git").mkdir(parents=True)
+            shutil.copytree(REPO / "assets/project-bootstrap", package)
+            manifest_path = package / "manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["config_sources"] = []
+            manifest_path.write_text(json.dumps(manifest))
+
+            table = project / ".infra/ci/local-path-dependencies.tsv"
+            table.parent.mkdir(parents=True)
+            table.write_text("../rs-dependency\tcustom-source\told-pin\n")
+            bootstrap = project / ".infra/bootstrap.sh"
+            shutil.copy2(BOOTSTRAP, bootstrap)
+            updater = project / "update-infra.sh"
+            shutil.copy2(REPO / "update-infra.sh", updater)
+
+            result = subprocess.run(["bash", str(updater)], env=env, capture_output=True,
+                                    text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("refs/heads/main", Path(env["GIT_LOG"]).read_text())
+            self.assertIn("prewarm", Path(env["CARGO_LOG"]).read_text())
+            self.assertFalse(table.exists())
+            self.assertTrue((project / ".infra/bootstrap-source.json").is_file())
 
     def test_template_and_self_bootstrap_update_defer_analyzer_and_obey_modes(self) -> None:
         for bootstrap in (BOOTSTRAP, REPO / ".infra/bootstrap.sh"):

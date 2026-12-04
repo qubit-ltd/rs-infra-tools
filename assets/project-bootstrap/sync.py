@@ -93,15 +93,16 @@ def load_manifest(package: Path) -> dict:
             raise ValueError(f"invalid config directory: {directory}")
         names.add(name)
         directories.add(directory)
-    retired = manifest.get("retired_targets", [])
-    if not isinstance(retired, list) or any(not isinstance(target, str) for target in retired):
-        raise ValueError("retired_targets must be an array of paths")
-    if len(retired) != len(set(retired)):
-        raise ValueError("duplicate retired target")
-    for target in retired:
-        safe_path(Path("/project-root"), target)
-        if target == SNAPSHOT.as_posix():
-            raise ValueError("cannot retire bootstrap snapshot")
+    for key in ("retired_targets", "removed_targets"):
+        targets = manifest.get(key, [])
+        if not isinstance(targets, list) or any(not isinstance(target, str) for target in targets):
+            raise ValueError(f"{key} must be an array of paths")
+        if len(targets) != len(set(targets)):
+            raise ValueError(f"duplicate target in {key}")
+        for target in targets:
+            safe_path(Path("/project-root"), target)
+            if target == SNAPSHOT.as_posix():
+                raise ValueError("cannot retire bootstrap snapshot")
     deprecated_profiles = manifest.get("deprecated_profiles", [])
     if (
         not isinstance(deprecated_profiles, list)
@@ -297,7 +298,8 @@ def retired_config_paths(project: Path, manifest: dict, snapshot: dict, current_
     """Remove unchanged retired files and release modified ones to the project."""
     obsolete = []
     recorded = snapshot.get("files", {})
-    for target in manifest.get("retired_targets", []):
+    removed = set(manifest.get("removed_targets", []))
+    for target in dict.fromkeys([*manifest.get("retired_targets", []), *manifest.get("removed_targets", [])]):
         if target in current_targets:
             continue
         path = safe_path(project, target)
@@ -306,6 +308,9 @@ def retired_config_paths(project: Path, manifest: dict, snapshot: dict, current_
             continue
         if not path.is_file():
             raise ValueError(f"retired config is not a regular file: {target}")
+        if target in removed:
+            obsolete.append(path)
+            continue
         if record is None or digest(path.read_bytes()) != record.get("sha256"):
             continue
         mode = bool(path.stat().st_mode & stat.S_IXUSR)
@@ -403,7 +408,8 @@ def main() -> int:
                 old_snapshot, drift = project_state(project)
                 if args.status:
                     current = old_snapshot.get("package_sha256")
-                    if current == package_digest and old_snapshot.get("config_sources", {}) == config_versions and not drift and bootstrap_config_update is None:
+                    removed_files = retired_config_paths(project, manifest, old_snapshot, set(package_files))
+                    if current == package_digest and old_snapshot.get("config_sources", {}) == config_versions and not drift and bootstrap_config_update is None and not removed_files:
                         print("bootstrap snapshot matches upstream package and shared config")
                         return 0
                     print(f"bootstrap package differs: installed={current or 'missing'} upstream={package_digest}")
@@ -413,6 +419,8 @@ def main() -> int:
                         print("locally modified or missing: " + ", ".join(drift))
                     if bootstrap_config_update is not None:
                         print("deprecated bootstrap profiles need cleanup")
+                    if removed_files:
+                        print("obsolete files need cleanup: " + ", ".join(str(path.relative_to(project)) for path in removed_files))
                     return 1
 
                 locally_modified = []
@@ -440,6 +448,7 @@ def main() -> int:
                         f".infra/{source['directory']}/" for source in manifest.get("config_sources", [])
                     )
                     retired_targets = set(manifest.get("retired_targets", []))
+                    retired_targets.update(manifest.get("removed_targets", []))
                     retained = {
                         target: record for target, record in old_snapshot.get("files", {}).items()
                         if target not in retired_targets

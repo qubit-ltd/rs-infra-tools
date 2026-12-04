@@ -7,15 +7,34 @@ shared_root=${RS_INFRA_SHARED_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
 source "$shared_root/.infra/lib/cleanup-build-artifacts.sh"
 source "$shared_root/.infra/lib/network-retry.sh"
 config="$project_root/.infra/ci/local-path-dependencies.tsv"
-[[ "$#" -le 1 ]] || { echo "usage: $0 [--check-locked]" >&2; exit 2; }
 mode=${1:-prepare}
-[[ "$mode" == prepare || "$mode" == --check-locked ]] || {
-    echo "usage: $0 [--check-locked]" >&2; exit 2;
-}
-if [[ ! -f "$config" ]]; then
+case "$mode:$#" in
+    prepare:0)
+        if [[ -f "$project_root/Cargo.toml" ]]; then
+            export RS_INFRA_PROJECT_ROOT="$project_root"
+            export RS_INFRA_SHARED_ROOT="$shared_root"
+            python_cmd=${RS_INFRA_PYTHON:-python3}
+            if ! "$python_cmd" -c 'import tomllib' 2>/dev/null; then
+                echo "error: Python 3.11 or later is required to prepare Cargo path dependencies" >&2
+                exit 2
+            fi
+            "$python_cmd" "$script_dir/prepare-cargo-path-dependencies.py" "$project_root" "${BASH_SOURCE[0]}"
+            exit
+        fi
+        ;;
+    --check-locked:1 | --checkout-default:3) ;;
+    *) echo "usage: $0 [--check-locked]" >&2; exit 2 ;;
+esac
+if [[ "$mode" != --checkout-default && ! -f "$config" ]]; then
     [[ "$mode" != --check-locked ]] && exit 0
     echo "error: locked dependency list is missing: $config" >&2
     exit 1
+fi
+
+if [[ "$mode" == --checkout-default ]]; then
+    exec 3< <(printf '%s\t%s\t%s\n' "$2" "$3" default)
+else
+    exec 3< "$config"
 fi
 
 # Pick an exact-destination, no-clobber rename implementation. BSD mv has no
@@ -123,6 +142,7 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
         continue
     fi
     if is_checkout_root "$target"; then
+        [[ "$mode" != --checkout-default ]] || continue
         validate_existing_checkout "$relative_path" "$target" "$repository_url" "$revision"
         continue
     elif [[ -e "$target" || -L "$target" ]]; then
@@ -150,7 +170,11 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
     trap cleanup EXIT
 
     checkout="$staging/checkout-${staging##*.}"
-    if [[ "$revision" =~ ^[[:xdigit:]]{40}$ ]]; then
+    if [[ "$mode" == --checkout-default ]]; then
+        infra_run_with_retry "clone $repository_url default branch" \
+            git -c http.connectTimeout="${RS_INFRA_GIT_CONNECT_TIMEOUT_SECONDS:-30}" \
+            clone --depth 1 -- "$repository_url" "$checkout"
+    elif [[ "$revision" =~ ^[[:xdigit:]]{40}$ ]]; then
         git init "$checkout"
         git -C "$checkout" remote add origin "$repository_url"
         infra_run_with_retry "fetch $repository_url revision $revision" \
@@ -238,4 +262,4 @@ if result != 0:
     rmdir "$lock"
     lock_owned=false
     trap - EXIT
-done < "$config"
+done <&3

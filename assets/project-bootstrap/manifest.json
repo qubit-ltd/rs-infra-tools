@@ -26,7 +26,11 @@
     ".infra/ci/defaults.toml",
     ".infra/style/exceptions.toml"
   ],
+  "removed_targets": [
+    ".infra/ci/local-path-dependencies.tsv"
+  ],
   "deprecated_profiles": [
+    "local-path-dependencies-default",
     "dependency-policy-default",
     "style-exceptions-default"
   ],
@@ -129,13 +133,6 @@
       {
         "source": "files/config/cargo-matrix-default",
         "target": ".infra/ci/cargo-matrix.json",
-        "executable": false
-      }
-    ],
-    "local-path-dependencies-default": [
-      {
-        "source": "files/config/local-path-dependencies-default",
-        "target": ".infra/ci/local-path-dependencies.tsv",
         "executable": false
       }
     ],
