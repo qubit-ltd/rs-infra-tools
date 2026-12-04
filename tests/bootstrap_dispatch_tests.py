@@ -1282,7 +1282,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             project = root / "project"
             project.mkdir()
             updater = project / "update-infra.sh"
-            shutil.copyfile(REPO / "update-infra.sh", updater)
+            shutil.copyfile(REPO / "assets/project-bootstrap/files/update-infra.sh", updater)
             updater.chmod(0o755)
             bin_dir = root / "bin"
             bin_dir.mkdir()
@@ -1292,6 +1292,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                 'if [[ "$1" == clone ]]; then\n'
                 '  destination="${@: -1}"\n'
                 '  mkdir -p "$destination/assets/project-bootstrap"\n'
+                '  touch "$destination/Cargo.toml"\n'
                 '  touch "$destination/assets/project-bootstrap/sync.py"\n'
                 'elif [[ "$1" == -C ]]; then\n'
                 '  printf "0123456789abcdef0123456789abcdef01234567\\n"\n'
@@ -1304,6 +1305,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 'if [[ "${1:-}" == -c ]]; then exit 0; fi\n'
                 'printf "%s\\n" "$@" > "$PYTHON_CALL_LOG"\n'
+                'printf "%s|%s\\n" "${RS_INFRA_SOURCE_REVISION-<unset>}" "${RS_INFRA_PROJECT_ROOT-<unset>}" > "$SYNC_ENV_LOG"\n'
             )
             python.chmod(0o755)
             cargo = bin_dir / "cargo"
@@ -1311,6 +1313,8 @@ class BootstrapDispatchTests(unittest.TestCase):
             cargo.write_text(
                 "#!/usr/bin/env bash\n"
                 'printf "%s\\n" "$@" > "$CARGO_CALL_LOG"\n'
+                'printf "%s|%s|%s|%s|%s|%s\\n" "${RS_INFRA_SHARED_ROOT-<unset>}" "${RS_INFRA_TOOLS_BIN-<unset>}" "${RS_INFRA_PROJECT_ROOT-<unset>}" "${RS_INFRA_BIN_DIR-<unset>}" "${RS_INFRA_CACHE_DIR-<unset>}" "${CARGO_TARGET_DIR-<unset>}" > "$CARGO_ENV_LOG"\n'
+                'exit "${CARGO_PREWARM_EXIT_STATUS:-0}"\n'
             )
             cargo.chmod(0o755)
             env = os.environ | {
@@ -1319,12 +1323,24 @@ class BootstrapDispatchTests(unittest.TestCase):
                 "RS_INFRA_PYTHON": str(python),
                 "PYTHON_CALL_LOG": str(call_log),
                 "CARGO_CALL_LOG": str(cargo_log),
+                "SYNC_ENV_LOG": str(root / "sync-env"),
+                "CARGO_ENV_LOG": str(root / "cargo-env"),
+                "RS_INFRA_SOURCE_REVISION": "stale-inherited-revision",
+                "RS_INFRA_CACHE_DIR": str(root / "caller-cache"),
+                "CARGO_TARGET_DIR": str(root / "caller-target"),
             }
-            for option in ([], ["--dry-run"], ["--status"]):
-                with self.subTest(option=option):
+            stale_env = {
+                "RS_INFRA_SHARED_ROOT": str(root / "old-project/shared"),
+                "RS_INFRA_TOOLS_BIN": str(root / "old-project/manager"),
+                "RS_INFRA_PROJECT_ROOT": str(root / "old-project"),
+                "RS_INFRA_BIN_DIR": str(root / "old-project/.infra/bin"),
+            }
+            for option, inherited in (([], False), ([], True), (["--dry-run"], True), (["--status"], True), (["--yes"], True)):
+                with self.subTest(option=option, inherited=inherited):
                     cargo_log.unlink(missing_ok=True)
+                    run_env = env | (stale_env if inherited else {})
                     result = subprocess.run(
-                        ["bash", str(updater), *option], env=env,
+                        ["bash", str(updater), *option], env=run_env,
                         capture_output=True, text=True, timeout=3,
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1333,17 +1349,40 @@ class BootstrapDispatchTests(unittest.TestCase):
                     self.assertIn("--project-root", args)
                     self.assertEqual(args[args.index("--project-root") + 1], str(project))
                     self.assertIn("--package-root", args)
+                    package_root = Path(args[args.index("--package-root") + 1])
+                    source_root = package_root.parent.parent
+                    self.assertEqual(
+                        (root / "sync-env").read_text().splitlines(),
+                        [f"0123456789abcdef0123456789abcdef01234567|{project}"],
+                    )
+                    self.assertIn("--defer-style-analyzer-install", args)
                     self.assertEqual(args[-len(option):] if option else [], option)
-                    self.assertNotIn("--yes", args)
+                    if option == ["--yes"]:
+                        self.assertIn("--yes", args)
+                    else:
+                        self.assertNotIn("--yes", args)
                     self.assertEqual(list(root.glob("rs-infra-bootstrap.*")), [])
-                    if option:
+                    if option in (["--dry-run"], ["--status"]):
                         self.assertFalse(cargo_log.exists())
+                        self.assertEqual(list(root.glob("rs-infra-bootstrap.*")), [])
                     else:
                         self.assertTrue(cargo_log.is_file())
                         self.assertEqual(
                             cargo_log.read_text().splitlines()[-5:],
                             ["--", "prewarm", "--project", str(project), "--install-style-analyzer"],
                         )
+                        self.assertIn(str(source_root / "Cargo.toml"), cargo_log.read_text().splitlines())
+                        self.assertEqual(
+                            (root / "cargo-env").read_text().splitlines(),
+                            [f"<unset>|<unset>|{project}|<unset>|{root / 'caller-cache'}|{root / 'caller-target'}"],
+                        )
+            result = subprocess.run(
+                ["bash", str(updater)],
+                env=env | stale_env | {"CARGO_PREWARM_EXIT_STATUS": "23"},
+                capture_output=True, text=True, timeout=3,
+            )
+            self.assertEqual(result.returncode, 23, result.stdout + result.stderr)
+            self.assertEqual(list(root.glob("rs-infra-bootstrap.*")), [])
 
     def test_stable_update_script_delegates_existing_project_to_bootstrap(self) -> None:
         with tempfile.TemporaryDirectory(prefix="stable-update-delegate-") as temp:
@@ -1351,7 +1390,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             project = root / "project"
             (project / ".infra").mkdir(parents=True)
             updater = project / "update-infra.sh"
-            shutil.copyfile(REPO / "update-infra.sh", updater)
+            shutil.copyfile(REPO / "assets/project-bootstrap/files/update-infra.sh", updater)
             updater.chmod(0o755)
             call_log = root / "bootstrap-args"
             bootstrap = project / ".infra/bootstrap.sh"
