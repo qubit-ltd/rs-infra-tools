@@ -47,6 +47,12 @@ if [[ "$entrypoint" == ".infra/bin/bootstrap-update.sh" ]]; then
     bootstrap_update=true
 fi
 
+if [[ "$bootstrap_update" == false && ( -n "${RS_INFRA_SHARED_ROOT:-}" || -n "${RS_INFRA_TOOLS_BIN:-}" ) ]]; then
+    [[ -n "${RS_INFRA_SHARED_ROOT:-}" ]] || { echo "error: RS_INFRA_SHARED_ROOT is required when RS_INFRA_TOOLS_BIN is set" >&2; exit 2; }
+    [[ -d "$RS_INFRA_SHARED_ROOT" && -r "$RS_INFRA_SHARED_ROOT" && -x "$RS_INFRA_SHARED_ROOT" ]] || { echo "error: RS_INFRA_SHARED_ROOT must be an accessible directory: $RS_INFRA_SHARED_ROOT" >&2; exit 2; }
+    [[ -n "${RS_INFRA_TOOLS_BIN:-}" && -f "$RS_INFRA_TOOLS_BIN" && -x "$RS_INFRA_TOOLS_BIN" ]] || { echo "error: RS_INFRA_TOOLS_BIN must be an executable file: ${RS_INFRA_TOOLS_BIN-<unset>}" >&2; exit 2; }
+fi
+
 manager_bin=
 if [[ "$bootstrap_update" == false && -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
     shared_root=$RS_INFRA_SHARED_ROOT
@@ -601,7 +607,8 @@ case "$entrypoint" in
             esac
         done
         manager_target_dir=${CARGO_TARGET_DIR:-"$cache_root/build/bootstrap-update/$manager_revision"}
-        if env CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
+        if env -u RUSTC -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER -u RUSTUP_TOOLCHAIN \
+            -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u RUSTDOC CARGO_TARGET_DIR="$manager_target_dir" cargo run --locked \
             --manifest-path "$shared_root/Cargo.toml" \
             --package qubit-infra-tools --bin rs-infra-tools -- "${prewarm_args[@]}"; then
             :

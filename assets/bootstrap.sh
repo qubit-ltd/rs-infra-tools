@@ -16,7 +16,13 @@ cache_root="$cache_home/rs-infra"
 mkdir -p "$cache_root/sources" "$cache_root/tools" "$cache_root/locks" "$cache_root/build/manager"
 manager_repo=https://github.com/qubit-ltd/rs-infra-tools.git
 
-if [[ -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
+if [[ "$entrypoint" != ".infra/bin/bootstrap-update.sh" && ( -n "${RS_INFRA_SHARED_ROOT:-}" || -n "${RS_INFRA_TOOLS_BIN:-}" ) ]]; then
+    [[ -n "${RS_INFRA_SHARED_ROOT:-}" ]] || { echo "error: RS_INFRA_SHARED_ROOT is required when RS_INFRA_TOOLS_BIN is set" >&2; exit 2; }
+    [[ -d "$RS_INFRA_SHARED_ROOT" && -r "$RS_INFRA_SHARED_ROOT" && -x "$RS_INFRA_SHARED_ROOT" ]] || { echo "error: RS_INFRA_SHARED_ROOT must be an accessible directory: $RS_INFRA_SHARED_ROOT" >&2; exit 2; }
+    [[ -n "${RS_INFRA_TOOLS_BIN:-}" && -f "$RS_INFRA_TOOLS_BIN" && -x "$RS_INFRA_TOOLS_BIN" ]] || { echo "error: RS_INFRA_TOOLS_BIN must be an executable file: ${RS_INFRA_TOOLS_BIN-<unset>}" >&2; exit 2; }
+fi
+
+if [[ "$entrypoint" != ".infra/bin/bootstrap-update.sh" && -n "${RS_INFRA_SHARED_ROOT:-}" && -x "${RS_INFRA_TOOLS_BIN:-}" ]]; then
     shared_root=$RS_INFRA_SHARED_ROOT
     manager_bin=$RS_INFRA_TOOLS_BIN
 else
@@ -149,9 +155,10 @@ case "$entrypoint" in
             echo "error: Python 3.10 or later is required to update infrastructure files" >&2
             exit 2
         fi
-        "$python_cmd" "$shared_root/assets/project-bootstrap/sync.py" \
+        RS_INFRA_SOURCE_REVISION="${manager_revision:-${RS_INFRA_SOURCE_REVISION:-}}" "$python_cmd" "$shared_root/assets/project-bootstrap/sync.py" \
             --project-root "$project_root" \
             --package-root "$shared_root/assets/project-bootstrap" \
+            --defer-style-analyzer-install \
             "$@"
         update_tools=true
         for arg in "$@"; do

@@ -1431,56 +1431,52 @@ class BootstrapDispatchTests(unittest.TestCase):
     def test_bootstrap_update_route_runs_manager_sync_source(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-update-route-") as temp:
             root = Path(temp)
-            project = root / "project"
-            shared = root / "shared"
+            env, revision, _ = self.make_bootstrap_fixture(root, REPO / "assets/bootstrap.sh")
+            project = Path(env["RS_INFRA_PROJECT_ROOT"])
+            shared = Path(env["RS_INFRA_CACHE_DIR"]) / "rs-infra/sources/rs-infra-tools" / revision
             package = shared / "assets/project-bootstrap"
             package.mkdir(parents=True)
+            (shared / ".git").mkdir()
+            (shared / ".infra/lib").mkdir(parents=True)
             call_log = root / "sync-args"
             (package / "sync.py").write_text(
                 "import os, sys\n"
                 "with open(os.environ['SYNC_CALL_LOG'], 'w', encoding='utf-8') as stream:\n"
                 "    stream.write('\\n'.join(sys.argv[1:]))\n"
             )
-            manager = root / "manager"
+            manager = root / "injected-manager"
             manager.write_text("#!/usr/bin/env bash\nexit 99\n")
             manager.chmod(0o755)
-            env = os.environ | {
-                "RS_INFRA_PROJECT_ROOT": str(project),
-                "RS_INFRA_SHARED_ROOT": str(shared),
+            env.update({
+                "RS_INFRA_SHARED_ROOT": str(root / "injected-shared"),
                 "RS_INFRA_TOOLS_BIN": str(manager),
-                "RS_INFRA_CACHE_DIR": str(root / "cache"),
                 "SYNC_CALL_LOG": str(call_log),
-            }
-            for bootstrap in (REPO / "assets/bootstrap.sh",):
-                installed = False
-                prewarm_log = root / "manager-args"
-                manager.write_text(
-                    "#!/usr/bin/env bash\n"
-                    'printf "%s\\n" "$@" > "$MANAGER_CALL_LOG"\n'
-                )
-                manager.chmod(0o755)
-                for option in ([], ["--dry-run"], ["--status"], ["--configs-only"]):
-                    with self.subTest(bootstrap=bootstrap, option=option):
-                        prewarm_log.unlink(missing_ok=True)
-                        result = subprocess.run(
-                            ["bash", str(bootstrap), ".infra/bin/bootstrap-update.sh", *option],
-                            env=env | {"MANAGER_CALL_LOG": str(prewarm_log)},
-                            capture_output=True, text=True, timeout=3,
-                        )
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                        self.assertEqual(
-                            call_log.read_text().splitlines(),
-                            ["--project-root", str(project), "--package-root", str(package),
-                             *(["--defer-style-analyzer-install"] if installed else []), *option],
-                        )
-                        if "--dry-run" in option or "--status" in option:
-                            self.assertFalse(prewarm_log.exists())
-                        else:
-                            self.assertEqual(
-                                prewarm_log.read_text().splitlines(),
-                                ["prewarm", "--project", str(project),
-                                 *(["--install-style-analyzer"] if installed and "--configs-only" not in option else [])],
-                            )
+            })
+            platform_manager = Path(env["RS_INFRA_CACHE_DIR"]) / "rs-infra/tools/rs-infra-tools/0123456789abcdef0123456789abcdef01234567/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)/bin/rs-infra-tools"
+            platform_manager.parent.mkdir(parents=True, exist_ok=True)
+            platform_manager.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$MANAGER_CALL_LOG\"\n", encoding="utf-8")
+            platform_manager.chmod(0o755)
+            for option in ([], ["--dry-run"], ["--status"], ["--configs-only"]):
+                with self.subTest(option=option):
+                    prewarm_log = root / "manager-args"
+                    prewarm_log.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["bash", str(REPO / "assets/bootstrap.sh"), ".infra/bin/bootstrap-update.sh", *option],
+                        env=env | {"MANAGER_CALL_LOG": str(prewarm_log)},
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(call_log.read_text().splitlines(), [
+                        "--project-root", str(project), "--package-root", str(package),
+                        "--defer-style-analyzer-install", *option,
+                    ])
+                    self.assertIn("ls-remote", Path(env["GIT_LOG"]).read_text())
+                    if "--dry-run" in option or "--status" in option:
+                        self.assertFalse(prewarm_log.exists())
+                    else:
+                        self.assertEqual(prewarm_log.read_text().splitlines(), [
+                            "prewarm", "--project", str(project),
+                        ])
 
     def test_template_and_self_bootstrap_update_defer_analyzer_and_obey_modes(self) -> None:
         for bootstrap in (BOOTSTRAP, REPO / ".infra/bootstrap.sh"):
@@ -1509,6 +1505,13 @@ class BootstrapDispatchTests(unittest.TestCase):
                         SYNC_CALL_LOG=str(sync_log),
                         CARGO_TARGET_DIR=str(root / "caller-target"),
                         FIXTURE_CARGO_TARGET_DIR=str(root / "caller-target"),
+                        RUSTC="caller-rustc",
+                        RUSTC_WRAPPER="caller-wrapper",
+                        RUSTC_WORKSPACE_WRAPPER="caller-workspace-wrapper",
+                        RUSTUP_TOOLCHAIN="caller-toolchain",
+                        RUSTFLAGS="caller-rustflags",
+                        CARGO_ENCODED_RUSTFLAGS="caller-encoded-rustflags",
+                        RUSTDOC="caller-rustdoc",
                     )
 
                     result = subprocess.run(
@@ -1524,6 +1527,10 @@ class BootstrapDispatchTests(unittest.TestCase):
                     if prewarm:
                         cargo_args = cargo_log.read_text(encoding="utf-8")
                         self.assertIn("prewarm", cargo_args)
+                        self.assertEqual(
+                            Path(env["RUNTIME_ENV_LOG"]).read_text().splitlines(),
+                            ["<unset>|<unset>|<unset>|<unset>|<unset>|<unset>|<unset>"],
+                        )
                         if install_analyzer:
                             self.assertIn("--install-style-analyzer", cargo_args)
                         else:
@@ -2052,6 +2059,7 @@ class BootstrapDispatchTests(unittest.TestCase):
         (bin_dir / "cargo").write_text(
             "#!/usr/bin/env bash\n"
             'printf "%s|%s|%s\\n" "$*" "${CARGO_TARGET_DIR-<unset>}" "${PATH}" >> "$CARGO_LOG"\n'
+            'if [[ "${1:-}" == run ]]; then printf "%s|%s|%s|%s|%s|%s|%s\\n" "${RUSTC-<unset>}" "${RUSTC_WRAPPER-<unset>}" "${RUSTC_WORKSPACE_WRAPPER-<unset>}" "${RUSTUP_TOOLCHAIN-<unset>}" "${RUSTFLAGS-<unset>}" "${CARGO_ENCODED_RUSTFLAGS-<unset>}" "${RUSTDOC-<unset>}" >> "$RUNTIME_ENV_LOG"; fi\n'
             'if [[ "$*" == *prewarm* ]]; then exit "${CARGO_PREWARM_EXIT_STATUS:-0}"; fi\n'
             'if [[ "${1:-}" == build ]]; then\n'
             '  mkdir -p "$FIXTURE_CARGO_TARGET_DIR/release"\n'
@@ -2072,12 +2080,14 @@ class BootstrapDispatchTests(unittest.TestCase):
             "FAKE_MANAGER_SOURCE": "https://github.com/qubit-ltd/rs-infra-tools.git",
             "GIT_LOG": str(root / "cache" / "git.log"),
             "CARGO_LOG": str(root / "cache" / "cargo.log"),
+            "RUNTIME_ENV_LOG": str(root / "cache" / "runtime-env.log"),
             "DOWNSTREAM_ENV_LOG": str(root / "cache" / "downstream-env.log"),
             "MANAGER_STUB": str(manager_stub),
             "FIXTURE_CARGO_TARGET_DIR": str(root / "cache" / "rs-infra" / "build" / "manager" / revision / "x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"),
         }
         for name in ("RS_INFRA_SHARED_ROOT", "RS_INFRA_TOOLS_BIN", "RS_INFRA_BIN_DIR"):
             env.pop(name, None)
+        env.pop("CARGO_TARGET_DIR", None)
         cache_root = Path(env["RS_INFRA_CACHE_DIR"]) / "rs-infra"
         lock = cache_root / f"locks/manager-{revision}.lock"
         return env, revision, lock
@@ -2103,6 +2113,10 @@ class BootstrapDispatchTests(unittest.TestCase):
                         original_target = str(root / original_target) if original_target else original_target
                         env["CARGO_TARGET_DIR"] = original_target
                     env["FIXTURE_CARGO_TARGET_DIR"] = original_target or f"{root}/cache/rs-infra/build/manager/{revision}/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"
+                    if original_target:
+                        env["CARGO_TARGET_DIR"] = original_target
+                    else:
+                        env.pop("CARGO_TARGET_DIR", None)
                     sentinel = root / "caller-sentinel"
                     sentinel.write_bytes(b"caller-owned\x00bytes\n")
                     sentinel.chmod(0o751)
@@ -2116,7 +2130,9 @@ class BootstrapDispatchTests(unittest.TestCase):
                     manager_target = original_target or f"{root}/cache/rs-infra/build/manager/{revision}/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"
                     self.assertTrue(cargo_lines[-1].startswith("build "))
                     self.assertEqual(cargo_lines[-1].split("|", 1)[1].split("|", 1)[0], manager_target)
-                    expected = "<unset>" if original_target is None else original_target
+                    installed = root / "cache" / "rs-infra/tools/rs-infra-tools" / revision / "x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)/bin/rs-infra-tools"
+                    self.assertEqual(installed.read_bytes(), Path(env["MANAGER_STUB"]).read_bytes())
+                    expected = "<unset>" if original_target in (None, "") else original_target
                     self.assertEqual((root / "cache" / "downstream-env.log").read_text().splitlines(), [expected])
                     second = self.run_bootstrap(bootstrap, env)
                     self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
@@ -2125,33 +2141,109 @@ class BootstrapDispatchTests(unittest.TestCase):
 
     def test_bootstrap_fixture_ignores_outer_cache_and_shared_manager(self) -> None:
         for bootstrap in (REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh", REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh"):
-            with self.subTest(bootstrap=bootstrap), tempfile.TemporaryDirectory(prefix="bootstrap-isolation-") as temp:
+            for outer_target_kind in ("empty", "sentinel"):
+                with self.subTest(bootstrap=bootstrap, outer_target_kind=outer_target_kind), tempfile.TemporaryDirectory(prefix="bootstrap-isolation-") as temp:
+                    root = Path(temp)
+                    outer_target = root / "outer-target"
+                    outer_target.mkdir()
+                    target_sentinel = outer_target / "do-not-touch"
+                    if outer_target_kind == "sentinel":
+                        target_sentinel.write_bytes(b"outer target sentinel\x00")
+                        target_sentinel.chmod(0o751)
+                    outer_cache = root / "outer-cache"
+                    outer_cache.mkdir()
+                    sentinel = root / "bypass-manager"
+                    sentinel.write_text("#!/usr/bin/env bash\nprintf 'bypassed\\n' >> \"$BYPASS_LOG\"\n")
+                    sentinel.chmod(0o755)
+                    outer_env = {
+                        "XDG_CACHE_HOME": str(outer_cache),
+                        "RS_INFRA_CACHE_DIR": str(outer_cache),
+                        "RS_INFRA_SHARED_ROOT": str(root / "outer-shared"),
+                        "RS_INFRA_TOOLS_BIN": str(sentinel),
+                        "RS_INFRA_BIN_DIR": str(root / "outer-bin"),
+                        "CARGO_TARGET_DIR": str(outer_target),
+                    }
+                    with patch.dict(os.environ, outer_env):
+                        env, _, lock = self.make_bootstrap_fixture(root, bootstrap)
+                    self.assertTrue(all(name not in env for name in ("RS_INFRA_SHARED_ROOT", "RS_INFRA_TOOLS_BIN", "RS_INFRA_BIN_DIR", "CARGO_TARGET_DIR")))
+                    self.assertEqual(env["RS_INFRA_CACHE_DIR"], str(root / "cache"))
+                    env["BYPASS_LOG"] = str(root / "bypass.log")
+                    env["FIXTURE_CARGO_TARGET_DIR"] = str(root / "cache" / "rs-infra/build/manager/0123456789abcdef0123456789abcdef01234567/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)")
+                    result = self.run_bootstrap(bootstrap, env)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse((root / "bypass.log").exists())
+                    self.assertEqual(list(outer_cache.iterdir()), [])
+                    cargo_lines = (root / "cache" / "cargo.log").read_text().splitlines()
+                    self.assertEqual(len(cargo_lines), 2)
+                    self.assertTrue(cargo_lines[-1].startswith("build "))
+                    self.assertFalse(lock.exists())
+                    if outer_target_kind == "empty":
+                        self.assertEqual(list(outer_target.iterdir()), [])
+                    else:
+                        self.assertEqual(target_sentinel.read_bytes(), b"outer target sentinel\x00")
+                        self.assertEqual(target_sentinel.stat().st_mode & 0o777, 0o751)
+
+    def test_bootstrap_rejects_invalid_manager_overrides_before_querying_upstream(self) -> None:
+        bootstraps = (BOOTSTRAP, REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh")
+        for bootstrap in bootstraps:
+            for invalid_kind in ("missing-bin", "missing-root", "bad-root", "bad-bin"):
+                with self.subTest(bootstrap=bootstrap, invalid_kind=invalid_kind), tempfile.TemporaryDirectory(prefix="bootstrap-invalid-override-") as temp:
+                    root = Path(temp)
+                    env, _, _ = self.make_bootstrap_fixture(root, bootstrap)
+                    shared = root / "shared"
+                    shared.mkdir()
+                    manager = root / "manager"
+                    manager.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                    manager.chmod(0o755)
+                    env["RS_INFRA_SHARED_ROOT"] = str(shared)
+                    env["RS_INFRA_TOOLS_BIN"] = str(manager)
+                    if invalid_kind == "missing-bin":
+                        env.pop("RS_INFRA_TOOLS_BIN")
+                    elif invalid_kind == "missing-root":
+                        env.pop("RS_INFRA_SHARED_ROOT")
+                    elif invalid_kind == "bad-root":
+                        env["RS_INFRA_SHARED_ROOT"] = str(root / "absent")
+                    else:
+                        manager.chmod(0o644)
+
+                    result = self.run_bootstrap(bootstrap, env)
+
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("RS_INFRA_", result.stderr)
+                    self.assertFalse(Path(env["GIT_LOG"]).exists())
+
+    def test_bootstrap_uses_valid_manager_overrides_without_upstream_query(self) -> None:
+        for bootstrap in (BOOTSTRAP, REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh"):
+            with self.subTest(bootstrap=bootstrap), tempfile.TemporaryDirectory(prefix="bootstrap-valid-override-") as temp:
                 root = Path(temp)
-                outer_cache = root / "outer-cache"
-                outer_cache.mkdir()
-                sentinel = root / "bypass-manager"
-                sentinel.write_text("#!/usr/bin/env bash\nprintf 'bypassed\\n' >> \"$BYPASS_LOG\"\n")
-                sentinel.chmod(0o755)
-                outer_env = {
-                    "XDG_CACHE_HOME": str(outer_cache),
-                    "RS_INFRA_CACHE_DIR": str(outer_cache),
-                    "RS_INFRA_SHARED_ROOT": str(root / "outer-shared"),
-                    "RS_INFRA_TOOLS_BIN": str(sentinel),
-                    "RS_INFRA_BIN_DIR": str(root / "outer-bin"),
-                }
-                with patch.dict(os.environ, outer_env):
-                    env, _, lock = self.make_bootstrap_fixture(root, bootstrap)
-                self.assertTrue(all(name not in env for name in ("RS_INFRA_SHARED_ROOT", "RS_INFRA_TOOLS_BIN", "RS_INFRA_BIN_DIR")))
-                self.assertEqual(env["RS_INFRA_CACHE_DIR"], str(root / "cache"))
-                env["BYPASS_LOG"] = str(root / "bypass.log")
+                env, _, _ = self.make_bootstrap_fixture(root, bootstrap)
+                shared = root / "shared"
+                helper = shared / ".infra/lib/infra-tool.sh"
+                helper.parent.mkdir(parents=True)
+                call_log = root / "manager-call"
+                manager = root / "manager"
+                manager.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'printf "%s\\n" "$@" > "$MANAGER_CALL_LOG"\n',
+                    encoding="utf-8",
+                )
+                manager.chmod(0o755)
+                helper.write_text(
+                    '#!/usr/bin/env bash\nexec "$RS_INFRA_TOOLS_BIN" latest --project "$RS_INFRA_PROJECT_ROOT" --tool rs-infra-style -- fix "$@"\n',
+                    encoding="utf-8",
+                )
+                helper.chmod(0o755)
+                env.update(
+                    RS_INFRA_SHARED_ROOT=str(shared),
+                    RS_INFRA_TOOLS_BIN=str(manager),
+                    MANAGER_CALL_LOG=str(call_log),
+                )
+
                 result = self.run_bootstrap(bootstrap, env)
+
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertFalse((root / "bypass.log").exists())
-                self.assertEqual(list(outer_cache.iterdir()), [])
-                cargo_lines = (root / "cache" / "cargo.log").read_text().splitlines()
-                self.assertEqual(len(cargo_lines), 2)
-                self.assertTrue(cargo_lines[-1].startswith("build "))
-                self.assertFalse(lock.exists())
+                self.assertIn("rs-infra-style", call_log.read_text(encoding="utf-8"))
+                self.assertFalse(Path(env["GIT_LOG"]).exists())
 
     def test_bootstrap_lock_timeout_requires_a_bounded_decimal_value(self) -> None:
         for bootstrap in (REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh", REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh"):
