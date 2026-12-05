@@ -2634,7 +2634,12 @@ class BootstrapDispatchTests(unittest.TestCase):
 
 
 class CargoPathBranchDispatchTests(unittest.TestCase):
-    def make_fixture(self, root: Path, branch: str | None = "dev-starfish") -> tuple[Path, Path, str, str]:
+    def make_fixture(
+        self,
+        root: Path,
+        branch: str | None = "dev-starfish",
+        dependency_path: str = "../dependency",
+    ) -> tuple[Path, Path, str, str]:
         project = root / "project"
         project.mkdir()
         remote = root / "remote"
@@ -2663,10 +2668,23 @@ class CargoPathBranchDispatchTests(unittest.TestCase):
         if branch is not None:
             metadata += f'branch = "{branch}"\n'
         (project / "Cargo.toml").write_text(
-            '[workspace]\nmembers = []\n\n[dependencies]\nfixture-dependency = { path = "../dependency" }\n' + metadata,
+            f'[workspace]\nmembers = []\n\n[dependencies]\nfixture-dependency = {{ path = "{dependency_path}" }}\n' + metadata,
             encoding="utf-8",
         )
         return project, bare, default_sha, branch_sha
+
+    def add_nested_package_to_branch(self, remote: Path) -> str:
+        work = remote.parent / "branch-update"
+        subprocess.run(["git", "clone", "--branch", "dev-starfish", str(remote), str(work)], capture_output=True, text=True, check=True)
+        nested = work / "nested"
+        nested.mkdir()
+        (nested / "Cargo.toml").write_text(
+            '[package]\nname = "fixture-dependency"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        self.git(work, "add", "nested/Cargo.toml")
+        self.git(work, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "add nested package")
+        self.git(work, "push", "origin", "dev-starfish")
+        return self.git(work, "rev-parse", "HEAD")
 
     @staticmethod
     def git(directory: Path, *args: str) -> str:
@@ -2737,6 +2755,23 @@ class CargoPathBranchDispatchTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), default_sha)
             self.assertNotEqual(default_sha, branch_sha)
+
+    def test_missing_nested_package_fails_before_publish_and_retry_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-missing-package-") as temp:
+            root = Path(temp)
+            project, remote, _, _ = self.make_fixture(root, dependency_path="../dependency/nested")
+            result = self.prepare(project)
+            checkout = root / "dependency"
+            self.assertNotEqual(result.returncode, 0, "the requested nested package is absent from the branch")
+            self.assertFalse(checkout.exists(), "invalid repository snapshot must not be published")
+            self.assertEqual(list(root.glob(".dependency.prepare.*")), [])
+            self.assertFalse((root / ".dependency.prepare-publish.lock").exists())
+
+            expected_sha = self.add_nested_package_to_branch(remote)
+            retried = self.prepare(project)
+            self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), expected_sha)
+            self.assertTrue((checkout / "nested/Cargo.toml").is_file())
 
 
 if __name__ == "__main__":

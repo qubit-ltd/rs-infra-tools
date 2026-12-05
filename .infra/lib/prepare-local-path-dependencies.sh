@@ -5,6 +5,7 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 project_root=${RS_INFRA_PROJECT_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
 shared_root=${RS_INFRA_SHARED_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
 checkout_branch=
+checkout_package=
 source "$shared_root/.infra/lib/cleanup-build-artifacts.sh"
 source "$shared_root/.infra/lib/network-retry.sh"
 config="$project_root/.infra/ci/local-path-dependencies.tsv"
@@ -23,7 +24,8 @@ case "$mode:$#" in
             exit
         fi
         ;;
-    --check-locked:1 | --checkout-default:3 | --checkout-branch:4) ;;
+    --check-locked:1 | --checkout-default:3 | --checkout-default:4 | \
+        --checkout-branch:4 | --checkout-branch:5) ;;
     *) echo "usage: $0 [--check-locked]" >&2; exit 2 ;;
 esac
 if [[ "$mode" != --checkout-default && "$mode" != --checkout-branch && ! -f "$config" ]]; then
@@ -38,6 +40,18 @@ if [[ "$mode" == --checkout-default || "$mode" == --checkout-branch ]]; then
             echo "error: invalid explicit dependency branch '$4'" >&2; exit 2;
         }
         checkout_branch=$4
+        checkout_package=${5:-}
+    elif [[ "$mode" == --checkout-default ]]; then
+        checkout_package=${4:-}
+    fi
+    if [[ -n "$checkout_package" ]]; then
+        case "/$checkout_package/" in
+            *"/../"* )
+                echo "error: invalid dependency package path '$checkout_package'" >&2; exit 2 ;;
+        esac
+        [[ "$checkout_package" != /* ]] || {
+            echo "error: invalid dependency package path '$checkout_package'" >&2; exit 2;
+        }
     fi
     exec 3< <(printf '%s\t%s\t%s\n' "$2" "$3" default)
 else
@@ -227,6 +241,23 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
     if [[ -n "$actual_status" ]]; then
         echo "error: staged dependency '$relative_path' is dirty: $actual_status" >&2
         exit 1
+    fi
+
+    if [[ -n "$checkout_package" ]]; then
+        package_manifest="$checkout/$checkout_package/Cargo.toml"
+        if [[ ! -f "$package_manifest" || ! -d "$checkout/$checkout_package" ]]; then
+            echo "error: staged dependency '$relative_path' does not contain package '$checkout_package'" >&2
+            exit 1
+        fi
+        checkout_root=$(cd "$checkout" && pwd -P)
+        package_root=$(cd "$checkout/$checkout_package" && pwd -P) || {
+            echo "error: cannot resolve staged dependency package '$checkout_package'" >&2
+            exit 1
+        }
+        case "$package_root" in
+            "$checkout_root" | "$checkout_root"/*) ;;
+            *) echo "error: staged dependency package '$checkout_package' resolves outside checkout" >&2; exit 1 ;;
+        esac
     fi
 
     if ! mkdir "$lock"; then

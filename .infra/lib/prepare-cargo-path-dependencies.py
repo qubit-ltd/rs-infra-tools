@@ -76,9 +76,10 @@ def prepare(project, checkout_script):
                 checkout, url, branch = repository_for(root, target, repositories)
                 if not dependency_manifest.is_file():
                     destination = os.path.relpath(checkout, project).replace(os.sep, "/")
-                    arguments = ["--checkout-default", destination, url]
+                    package_relative = target.relative_to(checkout).as_posix()
+                    arguments = ["--checkout-default", destination, url, package_relative]
                     if branch is not None:
-                        arguments = ["--checkout-branch", destination, url, branch]
+                        arguments = ["--checkout-branch", destination, url, branch, package_relative]
                     subprocess.run(
                         ["bash", str(checkout_script), *arguments],
                         check=True,
