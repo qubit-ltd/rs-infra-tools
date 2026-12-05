@@ -4,6 +4,7 @@ set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 project_root=${RS_INFRA_PROJECT_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
 shared_root=${RS_INFRA_SHARED_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
+checkout_branch=
 source "$shared_root/.infra/lib/cleanup-build-artifacts.sh"
 source "$shared_root/.infra/lib/network-retry.sh"
 config="$project_root/.infra/ci/local-path-dependencies.tsv"
@@ -22,16 +23,22 @@ case "$mode:$#" in
             exit
         fi
         ;;
-    --check-locked:1 | --checkout-default:3) ;;
+    --check-locked:1 | --checkout-default:3 | --checkout-branch:4) ;;
     *) echo "usage: $0 [--check-locked]" >&2; exit 2 ;;
 esac
-if [[ "$mode" != --checkout-default && ! -f "$config" ]]; then
+if [[ "$mode" != --checkout-default && "$mode" != --checkout-branch && ! -f "$config" ]]; then
     [[ "$mode" != --check-locked ]] && exit 0
     echo "error: locked dependency list is missing: $config" >&2
     exit 1
 fi
 
-if [[ "$mode" == --checkout-default ]]; then
+if [[ "$mode" == --checkout-default || "$mode" == --checkout-branch ]]; then
+    if [[ "$mode" == --checkout-branch ]]; then
+        [[ -n "$4" ]] && git check-ref-format --branch "$4" >/dev/null || {
+            echo "error: invalid explicit dependency branch '$4'" >&2; exit 2;
+        }
+        checkout_branch=$4
+    fi
     exec 3< <(printf '%s\t%s\t%s\n' "$2" "$3" default)
 else
     exec 3< "$config"
@@ -116,6 +123,7 @@ validate_existing_checkout() {
 
 while IFS=$'\t' read -r relative_path repository_url revision; do
     [[ -z "$relative_path" || "$relative_path" == \#* ]] && continue
+    [[ "$mode" != --checkout-branch ]] || revision=$checkout_branch
     case "$(canonical_repository_url "$repository_url")" in
         github.com/qubit-ltd/rs-infra-tools | github.com/qubit-ltd/rs-infra-ci | \
         github.com/qubit-ltd/rs-infra-coverage | github.com/qubit-ltd/rs-infra-dependency | \
@@ -142,7 +150,7 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
         continue
     fi
     if is_checkout_root "$target"; then
-        [[ "$mode" != --checkout-default ]] || continue
+        [[ "$mode" != --checkout-default && "$mode" != --checkout-branch ]] || continue
         validate_existing_checkout "$relative_path" "$target" "$repository_url" "$revision"
         continue
     elif [[ -e "$target" || -L "$target" ]]; then
@@ -174,6 +182,10 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
         infra_run_with_retry "clone $repository_url default branch" \
             git -c http.connectTimeout="${RS_INFRA_GIT_CONNECT_TIMEOUT_SECONDS:-30}" \
             clone --depth 1 -- "$repository_url" "$checkout"
+    elif [[ "$mode" == --checkout-branch ]]; then
+        infra_run_with_retry "clone $repository_url branch $revision" \
+            git -c http.connectTimeout="${RS_INFRA_GIT_CONNECT_TIMEOUT_SECONDS:-30}" \
+            clone --depth 1 --single-branch --branch "$revision" -- "$repository_url" "$checkout"
     elif [[ "$revision" =~ ^[[:xdigit:]]{40}$ ]]; then
         git init "$checkout"
         git -C "$checkout" remote add origin "$repository_url"
@@ -191,6 +203,16 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
         echo "error: cannot verify staged dependency '$relative_path': $actual_revision" >&2
         exit 1
     }
+    if [[ "$mode" == --checkout-branch ]]; then
+        actual_branch=$(git -C "$checkout" branch --show-current 2>&1) || {
+            echo "error: cannot verify staged dependency '$relative_path' branch: $actual_branch" >&2
+            exit 1
+        }
+        if [[ "$actual_branch" != "$revision" ]]; then
+            echo "error: staged dependency '$relative_path' branch mismatch: actual $actual_branch; expected $revision" >&2
+            exit 1
+        fi
+    fi
     if [[ "$revision" =~ ^[[:xdigit:]]{40}$ && "$actual_revision" != "$revision" ]]; then
         echo "error: staged dependency '$relative_path' HEAD mismatch: actual $actual_revision; expected $revision" >&2
         exit 1

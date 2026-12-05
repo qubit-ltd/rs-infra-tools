@@ -35,9 +35,23 @@ def prepare(project, checkout_script):
         directory = manifest_path.parent
         workspace = manifest.get("workspace", {})
         configured = workspace.get("metadata", {}).get("rs-infra", {}).get("path-dependencies", {})
-        repositories = repositories | {
-            (directory / path).resolve(): entry["git"] for path, entry in configured.items()
-        }
+        configured_repositories = {}
+        for path, entry in configured.items():
+            if not isinstance(entry, dict) or not isinstance(entry.get("git"), str):
+                raise ValueError(f"invalid path dependency configuration for {path}")
+            branch = entry.get("branch")
+            if branch is not None:
+                if not isinstance(branch, str) or not branch.strip():
+                    raise ValueError(f"branch for path dependency {path} must be a non-empty Git branch")
+                checked = subprocess.run(
+                    ["git", "check-ref-format", "--branch", branch],
+                    capture_output=True,
+                    text=True,
+                )
+                if checked.returncode != 0:
+                    raise ValueError(f"invalid Git branch {branch!r} for path dependency {path}")
+            configured_repositories[(directory / path).resolve()] = (entry["git"], branch)
+        repositories = repositories | configured_repositories
         excluded = {
             Path(match).resolve()
             for pattern in workspace.get("exclude", [])
@@ -59,15 +73,38 @@ def prepare(project, checkout_script):
                     pending.append((root, dependency_manifest, repositories))
                     continue
 
-                checkout, url = repository_for(root, target, repositories)
+                checkout, url, branch = repository_for(root, target, repositories)
                 if not dependency_manifest.is_file():
                     destination = os.path.relpath(checkout, project).replace(os.sep, "/")
+                    arguments = ["--checkout-default", destination, url]
+                    if branch is not None:
+                        arguments = ["--checkout-branch", destination, url, branch]
                     subprocess.run(
-                        ["bash", str(checkout_script), "--checkout-default", destination, url],
+                        ["bash", str(checkout_script), *arguments],
                         check=True,
                     )
                     if not dependency_manifest.is_file():
                         raise ValueError(f"{dependency_manifest} is missing in checkout {checkout}")
+                    if branch is not None:
+                        checkout = checkout.resolve()
+                        actual_branch = subprocess.run(
+                            ["git", "-C", str(checkout), "branch", "--show-current"],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        ).stdout.strip()
+                        actual_revision = subprocess.run(
+                            ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        ).stdout.strip()
+                        if actual_branch != branch:
+                            raise ValueError(f"checkout for {target} is on branch {actual_branch!r}; expected {branch!r}")
+                        package_directory = target.resolve()
+                        if not (package_directory / "Cargo.toml").is_file():
+                            raise ValueError(f"package manifest is missing from canonical path {package_directory}")
+                        print(f"Prepared Cargo path dependency branch={branch} commit={actual_revision} package={package_directory}")
                 checkout_manifest = checkout / "Cargo.toml"
                 if checkout_manifest.is_file():
                     pending.append((checkout, checkout_manifest, repositories))
@@ -77,15 +114,16 @@ def prepare(project, checkout_script):
 def repository_for(root, target, repositories):
     for candidate in (target, *target.parents):
         if candidate in repositories:
-            return candidate, repositories[candidate]
+            url, branch = repositories[candidate]
+            return candidate, url, branch
     relative = Path(os.path.relpath(target, root))
     candidate = root
     for part in relative.parts:
         candidate = (candidate / part).resolve()
         if re.fullmatch(r"rs-[A-Za-z0-9_-]+", part):
-            return candidate, f"https://github.com/qubit-ltd/{part}.git"
+            return candidate, f"https://github.com/qubit-ltd/{part}.git", None
     if (target / "Cargo.toml").is_file():
-        return target, ""
+        return target, "", None
     raise ValueError(f"cannot infer the repository for {target}; set workspace.metadata.rs-infra.path-dependencies")
 
 

@@ -2633,5 +2633,111 @@ class BootstrapDispatchTests(unittest.TestCase):
                     output_file.close()
 
 
+class CargoPathBranchDispatchTests(unittest.TestCase):
+    def make_fixture(self, root: Path, branch: str | None = "dev-starfish") -> tuple[Path, Path, str, str]:
+        project = root / "project"
+        project.mkdir()
+        remote = root / "remote"
+        remote.mkdir()
+        (remote / "Cargo.toml").write_text(
+            '[package]\nname = "fixture-dependency"\nversion = "0.1.0"\n', encoding="utf-8"
+        )
+        (remote / "marker.txt").write_text("default branch\n", encoding="utf-8")
+        self.git(remote, "init", "-b", "main")
+        self.git(remote, "add", ".")
+        self.git(
+            remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "default"
+        )
+        default_sha = self.git(remote, "rev-parse", "HEAD")
+        self.git(remote, "switch", "-c", "dev-starfish")
+        (remote / "marker.txt").write_text("dev-starfish branch\n", encoding="utf-8")
+        self.git(remote, "add", "marker.txt")
+        self.git(
+            remote, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "dev-starfish"
+        )
+        branch_sha = self.git(remote, "rev-parse", "HEAD")
+        bare = root / "origin.git"
+        subprocess.run(["git", "clone", "--bare", str(remote), str(bare)], capture_output=True, text=True, check=True)
+        self.git(bare, "symbolic-ref", "HEAD", "refs/heads/main")
+        metadata = f'\n[workspace.metadata.rs-infra.path-dependencies."../dependency"]\ngit = "{bare.as_uri()}"\n'
+        if branch is not None:
+            metadata += f'branch = "{branch}"\n'
+        (project / "Cargo.toml").write_text(
+            '[workspace]\nmembers = []\n\n[dependencies]\nfixture-dependency = { path = "../dependency" }\n' + metadata,
+            encoding="utf-8",
+        )
+        return project, bare, default_sha, branch_sha
+
+    @staticmethod
+    def git(directory: Path, *args: str) -> str:
+        result = subprocess.run(["git", "-C", str(directory), *args], capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    def prepare(self, project: Path, branch: str | None = "dev-starfish") -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.update(RS_INFRA_PROJECT_ROOT=str(project), RS_INFRA_NETWORK_MAX_ATTEMPTS="1")
+        if branch == "unknown-branch":
+            manifest = project / "Cargo.toml"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace('branch = "dev-starfish"', 'branch = "unknown-branch"'),
+                encoding="utf-8",
+            )
+        return subprocess.run(
+            ["bash", str(REPO / ".infra/lib/prepare-local-path-dependencies.sh")],
+            env=env, capture_output=True, text=True, timeout=20,
+        )
+
+    def test_missing_checkout_uses_configured_branch_sha(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-branch-") as temp:
+            root = Path(temp)
+            project, _, default_sha, branch_sha = self.make_fixture(root)
+            result = self.prepare(project)
+            checkout = root / "dependency"
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotEqual(default_sha, branch_sha)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), branch_sha)
+            self.assertEqual(self.git(checkout, "branch", "--show-current"), "dev-starfish")
+            self.assertEqual((checkout / "marker.txt").read_text(encoding="utf-8"), "dev-starfish branch\n")
+            self.assertIn(branch_sha, result.stdout)
+            self.assertIn(str(checkout.resolve()), result.stdout)
+
+    def test_unknown_branch_fails_and_cleans_staging_without_final_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-unknown-branch-") as temp:
+            root = Path(temp)
+            project, _, _, _ = self.make_fixture(root)
+            result = self.prepare(project, branch="unknown-branch")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / "dependency").exists())
+            self.assertEqual(list(root.glob(".dependency.prepare.*")), [])
+            self.assertFalse((root / ".dependency.prepare-publish.lock").exists())
+
+    def test_missing_branch_configuration_keeps_default_checkout_behavior(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-default-branch-") as temp:
+            root = Path(temp)
+            project, _, default_sha, branch_sha = self.make_fixture(root, branch=None)
+            result = self.prepare(project, branch=None)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            checkout = root / "dependency"
+            self.assertNotEqual(default_sha, branch_sha)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), default_sha)
+            self.assertEqual((checkout / "marker.txt").read_text(encoding="utf-8"), "default branch\n")
+
+    def test_existing_checkout_is_preserved(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-existing-") as temp:
+            root = Path(temp)
+            project, remote, default_sha, branch_sha = self.make_fixture(root)
+            checkout = root / "dependency"
+            subprocess.run(
+                ["git", "clone", "--branch", "main", str(remote), str(checkout)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            result = self.prepare(project)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), default_sha)
+            self.assertNotEqual(default_sha, branch_sha)
+
+
 if __name__ == "__main__":
     unittest.main()
