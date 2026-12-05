@@ -74,7 +74,9 @@ def prepare(project, checkout_script):
                     continue
 
                 checkout, url, branch = repository_for(root, target, repositories)
-                if not dependency_manifest.is_file():
+                if dependency_manifest.is_file() and branch is not None:
+                    validate_existing_branch_checkout(checkout, url, branch)
+                elif not dependency_manifest.is_file():
                     destination = os.path.relpath(checkout, project).replace(os.sep, "/")
                     package_relative = target.relative_to(checkout).as_posix()
                     arguments = ["--checkout-default", destination, url, package_relative]
@@ -126,6 +128,54 @@ def repository_for(root, target, repositories):
     if (target / "Cargo.toml").is_file():
         return target, "", None
     raise ValueError(f"cannot infer the repository for {target}; set workspace.metadata.rs-infra.path-dependencies")
+
+
+def validate_existing_branch_checkout(checkout, expected_url, branch):
+    actual_url = git_output(checkout, "remote", "get-url", "origin")
+    if canonical_repository_url(actual_url) != canonical_repository_url(expected_url):
+        raise ValueError(f"existing checkout origin mismatch: actual {actual_url}; expected {expected_url}")
+
+    actual_branch = git_output(checkout, "branch", "--show-current")
+    if actual_branch and actual_branch != branch:
+        raise ValueError(f"existing checkout is on branch {actual_branch!r}; expected {branch!r}")
+
+    revision = git_output(checkout, "rev-parse", "--verify", "HEAD^{commit}")
+    branch_ref = f"refs/remotes/origin/{branch}"
+    if not git_succeeds(checkout, "show-ref", "--verify", "--quiet", branch_ref):
+        raise ValueError(f"cannot verify existing checkout against configured branch ref {branch_ref}")
+    if not git_succeeds(checkout, "merge-base", "--is-ancestor", revision, branch_ref):
+        raise ValueError(f"existing checkout commit {revision} is not contained in configured branch ref {branch_ref}")
+
+
+def git_output(checkout, *arguments):
+    result = subprocess.run(
+        ["git", "-C", str(checkout), *arguments],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"git {' '.join(arguments)} failed for {checkout}: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def git_succeeds(checkout, *arguments):
+    return subprocess.run(
+        ["git", "-C", str(checkout), *arguments],
+        capture_output=True,
+        text=True,
+    ).returncode == 0
+
+
+def canonical_repository_url(url):
+    if url.startswith("git@") and ":" in url:
+        host, path = url[4:].split(":", 1)
+        url = f"{host}/{path}"
+    elif "://" in url:
+        url = url.split("://", 1)[1]
+        if url.startswith("git@"):
+            url = url[4:]
+    url = url.rstrip("/")
+    return url[:-4] if url.endswith(".git") else url
 
 
 if __name__ == "__main__":

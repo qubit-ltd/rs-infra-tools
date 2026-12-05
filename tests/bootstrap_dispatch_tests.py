@@ -2740,7 +2740,7 @@ class CargoPathBranchDispatchTests(unittest.TestCase):
             self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), default_sha)
             self.assertEqual((checkout / "marker.txt").read_text(encoding="utf-8"), "default branch\n")
 
-    def test_existing_checkout_is_preserved(self) -> None:
+    def test_existing_checkout_on_different_branch_fails_without_changes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cargo-path-existing-") as temp:
             root = Path(temp)
             project, remote, default_sha, branch_sha = self.make_fixture(root)
@@ -2752,9 +2752,104 @@ class CargoPathBranchDispatchTests(unittest.TestCase):
                 check=True,
             )
             result = self.prepare(project)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), default_sha)
+            self.assertEqual(self.git(checkout, "branch", "--show-current"), "main")
+            self.assertEqual((checkout / "marker.txt").read_text(encoding="utf-8"), "default branch\n")
+            self.assertNotEqual(default_sha, branch_sha)
+
+    def test_existing_checkout_with_wrong_source_fails_without_changes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-existing-source-") as temp:
+            root = Path(temp)
+            project, remote, _, branch_sha = self.make_fixture(root)
+            checkout = root / "dependency"
+            subprocess.run(
+                ["git", "clone", "--branch", "dev-starfish", str(remote), str(checkout)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.git(checkout, "remote", "set-url", "origin", (root / "different-origin.git").as_uri())
+
+            result = self.prepare(project)
+
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), branch_sha)
+            self.assertEqual(self.git(checkout, "branch", "--show-current"), "dev-starfish")
+            self.assertEqual(
+                self.git(checkout, "remote", "get-url", "origin"), (root / "different-origin.git").as_uri()
+            )
+
+    def test_existing_detached_checkout_is_accepted_when_commit_is_in_branch_ref(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-existing-detached-") as temp:
+            root = Path(temp)
+            project, remote, _, branch_sha = self.make_fixture(root)
+            checkout = root / "dependency"
+            subprocess.run(
+                ["git", "clone", "--branch", "dev-starfish", str(remote), str(checkout)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.git(checkout, "checkout", "--detach", branch_sha)
+
+            result = self.prepare(project)
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), branch_sha)
+            self.assertEqual(self.git(checkout, "branch", "--show-current"), "")
+
+    def test_existing_detached_checkout_outside_branch_ref_fails_without_changes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-existing-unrelated-detached-") as temp:
+            root = Path(temp)
+            project, remote, _, _ = self.make_fixture(root)
+            checkout = root / "dependency"
+            subprocess.run(
+                ["git", "clone", "--branch", "dev-starfish", str(remote), str(checkout)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.git(checkout, "checkout", "--orphan", "unrelated")
+            (checkout / "marker.txt").write_text("unrelated commit\n", encoding="utf-8")
+            self.git(checkout, "add", "marker.txt")
+            self.git(
+                checkout,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "unrelated",
+            )
+            unrelated_sha = self.git(checkout, "rev-parse", "HEAD")
+            self.git(checkout, "checkout", "--detach", unrelated_sha)
+
+            result = self.prepare(project)
+
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), unrelated_sha)
+            self.assertEqual(self.git(checkout, "branch", "--show-current"), "")
+            self.assertEqual((checkout / "marker.txt").read_text(encoding="utf-8"), "unrelated commit\n")
+
+    def test_existing_checkout_without_branch_configuration_keeps_old_behavior(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-existing-default-") as temp:
+            root = Path(temp)
+            project, remote, default_sha, _ = self.make_fixture(root, branch=None)
+            checkout = root / "dependency"
+            subprocess.run(
+                ["git", "clone", "--branch", "main", str(remote), str(checkout)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            result = self.prepare(project, branch=None)
+
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), default_sha)
-            self.assertNotEqual(default_sha, branch_sha)
+            self.assertEqual(self.git(checkout, "branch", "--show-current"), "main")
 
     def test_missing_nested_package_fails_before_publish_and_retry_succeeds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cargo-path-missing-package-") as temp:
