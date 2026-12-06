@@ -136,13 +136,15 @@ def validate_existing_branch_checkout(checkout, expected_url, branch):
         raise ValueError(f"existing checkout origin mismatch: actual {actual_url}; expected {expected_url}")
 
     actual_branch = git_output(checkout, "branch", "--show-current")
-    if actual_branch and actual_branch != branch:
-        raise ValueError(f"existing checkout is on branch {actual_branch!r}; expected {branch!r}")
-
     revision = git_output(checkout, "rev-parse", "--verify", "HEAD^{commit}")
     branch_ref = f"refs/remotes/origin/{branch}"
     if not git_succeeds(checkout, "show-ref", "--verify", "--quiet", branch_ref):
         raise ValueError(f"cannot verify existing checkout against configured branch ref {branch_ref}")
+    if actual_branch and actual_branch != branch:
+        branch_tip = git_output(checkout, "rev-parse", "--verify", f"{branch_ref}^{{commit}}")
+        if revision == branch_tip:
+            return
+        raise ValueError(f"existing checkout is on branch {actual_branch!r}; expected {branch!r}")
     if not git_succeeds(checkout, "merge-base", "--is-ancestor", revision, branch_ref):
         raise ValueError(f"existing checkout commit {revision} is not contained in configured branch ref {branch_ref}")
 

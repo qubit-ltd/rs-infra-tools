@@ -2758,6 +2758,24 @@ class CargoPathBranchDispatchTests(unittest.TestCase):
             self.assertEqual((checkout / "marker.txt").read_text(encoding="utf-8"), "default branch\n")
             self.assertNotEqual(default_sha, branch_sha)
 
+    def test_existing_checkout_on_different_branch_at_configured_tip_is_reused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cargo-path-existing-same-tip-") as temp:
+            root = Path(temp)
+            project, _, _, branch_sha = self.make_fixture(root)
+            checkout = root / "dependency"
+            result = self.prepare(project)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.git(checkout, "switch", "-c", "local-development")
+            marker = checkout / "marker.txt"
+            marker.write_text("local edit\n", encoding="utf-8")
+
+            result = self.prepare(project)
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), branch_sha)
+            self.assertEqual(self.git(checkout, "branch", "--show-current"), "local-development")
+            self.assertEqual(marker.read_text(encoding="utf-8"), "local edit\n")
+
     def test_existing_checkout_with_wrong_source_fails_without_changes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cargo-path-existing-source-") as temp:
             root = Path(temp)
