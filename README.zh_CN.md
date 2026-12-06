@@ -27,6 +27,14 @@ cargo install --git https://github.com/qubit-ltd/rs-infra-tools.git --tag v0.1.0
 
 默认共享缓存位于 `${XDG_CACHE_HOME:-~/.cache}/qubit/rs-infra`。设置 `RS_INFRA_CACHE_DIR` 可以更换缓存根目录。源码和编译结果按 Git 提交、主机目标及 Rust 编译器版本区分。网络操作默认最多重试 4 次，等待时间按 2、4、8 秒递增；可以用 `RS_INFRA_NETWORK_MAX_ATTEMPTS` 和 `RS_INFRA_NETWORK_RETRY_DELAY_SECONDS` 调整策略。
 
+manager 默认通过 HTTPS 获取 `rs-infra-tools`。安装或更新时，可设置 `RS_INFRA_TOOLS_REPOSITORY` 改用 SSH：
+
+```bash
+RS_INFRA_TOOLS_REPOSITORY=git@github.com:qubit-ltd/rs-infra-tools.git ./update-infra.sh
+```
+
+该变量也接受 `ssh://git@github.com/qubit-ltd/rs-infra-tools.git`，且必须指向 `qubit-ltd/rs-infra-tools`。
+
 也可以直接调用命令行入口：
 
 ```bash

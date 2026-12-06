@@ -33,6 +33,14 @@ The first run requires Git, Python 3.10 or later, Rust 1.94 or later, and Cargo.
 
 The default shared cache is `${XDG_CACHE_HOME:-~/.cache}/qubit/rs-infra`. Set `RS_INFRA_CACHE_DIR` to choose another cache root. Cached sources and binaries are keyed by Git revision, host target, and Rust compiler version. Network operations retry four times by default with exponential delays; `RS_INFRA_NETWORK_MAX_ATTEMPTS` and `RS_INFRA_NETWORK_RETRY_DELAY_SECONDS` change the retry policy.
 
+The manager repository uses HTTPS by default. Set `RS_INFRA_TOOLS_REPOSITORY` to use an SSH remote during installation or updates:
+
+```bash
+RS_INFRA_TOOLS_REPOSITORY=git@github.com:qubit-ltd/rs-infra-tools.git ./update-infra.sh
+```
+
+The variable also accepts `ssh://git@github.com/qubit-ltd/rs-infra-tools.git` and must identify `qubit-ltd/rs-infra-tools`.
+
 The command-line entry points are also available directly:
 
 ```bash

@@ -42,11 +42,20 @@ class ProjectBootstrapSyncTests(unittest.TestCase):
         current_bootstrap = (REPO / ".infra/bootstrap.sh").read_text()
         repository_updater = (REPO / "update-infra.sh").read_text()
         manager_updater = (REPO / "assets/bootstrap.sh").read_text()
-        self.assertIn("repository=https://github.com/qubit-ltd/rs-infra-tools.git", updater)
-        self.assertIn("manager_repo=https://github.com/qubit-ltd/rs-infra-tools.git", manager_bootstrap)
-        self.assertIn("manager_repo=https://github.com/qubit-ltd/rs-infra-tools.git", current_bootstrap)
-        self.assertIn("repository=https://github.com/qubit-ltd/rs-infra-tools.git", repository_updater)
-        self.assertIn("manager_repo=https://github.com/qubit-ltd/rs-infra-tools.git", manager_updater)
+        self.assertIn("repository=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}", updater)
+        self.assertIn("manager_repo=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}", manager_bootstrap)
+        self.assertIn("manager_repo=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}", current_bootstrap)
+        self.assertIn("repository=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}", repository_updater)
+        self.assertIn("manager_repo=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}", manager_updater)
+        for repository in (
+            "https://github.com/qubit-ltd/rs-infra-tools.git",
+            "git@github.com:qubit-ltd/rs-infra-tools.git",
+            "ssh://git@github.com/qubit-ltd/rs-infra-tools.git",
+        ):
+            self.assertIn(repository, updater)
+        self.assertIn("https://github.com/*", manager_bootstrap)
+        self.assertIn("git@github.com:*", manager_bootstrap)
+        self.assertIn("ssh://git@github.com/*", manager_bootstrap)
         self.assertIn(
             {"source": "files/.infra/bin/bootstrap-update.sh", "target": ".infra/bin/bootstrap-update.sh", "executable": True},
             manifest["files"],

@@ -14,7 +14,11 @@ esac
 cache_home=${RS_INFRA_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/qubit}
 cache_root="$cache_home/rs-infra"
 mkdir -p "$cache_root/sources" "$cache_root/tools" "$cache_root/locks" "$cache_root/build/manager"
-manager_repo=https://github.com/qubit-ltd/rs-infra-tools.git
+manager_repo=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}
+case "$manager_repo" in
+    https://github.com/qubit-ltd/rs-infra-tools.git|git@github.com:qubit-ltd/rs-infra-tools.git|ssh://git@github.com/qubit-ltd/rs-infra-tools.git) ;;
+    *) echo "error: RS_INFRA_TOOLS_REPOSITORY must identify qubit-ltd/rs-infra-tools using HTTPS or SSH" >&2; exit 2 ;;
+esac
 
 if [[ "$entrypoint" != ".infra/bin/bootstrap-update.sh" && ( -n "${RS_INFRA_SHARED_ROOT:-}" || -n "${RS_INFRA_TOOLS_BIN:-}" ) ]]; then
     [[ -n "${RS_INFRA_SHARED_ROOT:-}" ]] || { echo "error: RS_INFRA_SHARED_ROOT is required when RS_INFRA_TOOLS_BIN is set" >&2; exit 2; }
