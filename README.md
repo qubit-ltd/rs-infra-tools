@@ -48,6 +48,18 @@ rs-infra-tools latest --project . --tool rs-infra-style -- check
 rs-infra-tools prewarm --project .
 ```
 
+### Local Cargo build slots
+
+On Linux, project workloads launched through the managed entrypoints use
+[`cargo-run`](https://github.com/qubit-ltd/rs-infra-cargo) by default. The
+manager uses an existing runner on `PATH` or builds it in the shared tool
+cache on first use. Each standalone tool invocation holds a slot for its
+whole operation. `rs-infra-ci` allocates slots for its own tasks.
+
+GitHub Actions, including self-hosted runners, uses its existing Cargo
+cache and target directories. Local callers can set
+`RS_INFRA_CARGO_RUN=0` to use the same direct execution path.
+
 ### Read-only project source analysis
 
 After one normal update, analyze the launcher project from any working directory:

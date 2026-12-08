@@ -42,6 +42,16 @@ rs-infra-tools latest --project . --tool rs-infra-style -- check
 rs-infra-tools prewarm --project .
 ```
 
+### 本地 Cargo 构建槽
+
+在 Linux 上，通过受管理入口启动的项目任务默认使用
+[`cargo-run`](https://github.com/qubit-ltd/rs-infra-cargo)。管理器优先使用
+`PATH` 上已有的 runner，首次缺失时在共享工具缓存里构建。单独启动的工具
+在整个操作期间持有一个槽位，`rs-infra-ci` 则为自己的各个任务分配槽位。
+
+GitHub Actions（包括自托管 runner）继续使用原有的 Cargo 缓存和构建目录。
+本地可以设置 `RS_INFRA_CARGO_RUN=0` 改用直接执行方式。
+
 ### 只读项目源码分析
 
 正常更新一次后，可以从任意工作目录调用项目入口：

@@ -44,6 +44,8 @@ const TOOLS: &[Tool] = &[
     Tool::new("rs-infra-style", "rs-infra-style", "qubit-infra-style"),
     Tool::new("rs-infra-verify", "rs-infra-verify", "qubit-infra-verify"),
 ];
+/// Local Cargo slot runner, resolved only for workloads that use it.
+const CARGO_RUNNER: Tool = Tool::new("cargo-run", "rs-infra-cargo", "qubit-infra-cargo");
 const MANAGER: Tool = Tool::new("rs-infra-tools", "rs-infra-tools", "qubit-infra-tools");
 
 /// Resolves the latest main revision, builds it once in the user cache, and
@@ -70,9 +72,15 @@ const MANAGER: Tool = Tool::new("rs-infra-tools", "rs-infra-tools", "qubit-infra
 /// fails.
 pub fn run_latest(project: &Path, tool: &str, args: &[String]) -> Result<i32> {
     let selected = find_tool(tool)?;
+    let use_runner = uses_cargo_runner(selected.name, args);
+    let existing_runner = if use_runner { cargo_runner_on_path()? } else { None };
     let mut names = vec![selected.name];
     if selected.name == "rs-infra-ci" {
         names.extend(TOOLS.iter().map(|item| item.name).filter(|name| *name != selected.name));
+    }
+
+    if use_runner && existing_runner.is_none() {
+        names.push(CARGO_RUNNER.name);
     }
 
     let cache = cache_root()?.join("rs-infra");
@@ -109,7 +117,21 @@ pub fn run_latest(project: &Path, tool: &str, args: &[String]) -> Result<i32> {
         .iter()
         .find(|resolved_tool| resolved_tool.tool.name == selected.name)
         .context("selected tool was not resolved")?;
-    let mut command = Command::new(&selected_tool.executable);
+    let runner = existing_runner.or_else(|| {
+        resolved
+            .iter()
+            .find(|item| item.tool.name == CARGO_RUNNER.name)
+            .map(|item| item.executable.clone())
+    });
+    let mut command = if let Some(runner) = &runner
+        && selected.name != "rs-infra-ci"
+    {
+        let mut wrapped = Command::new(runner);
+        wrapped.args(["exec", "--"]).arg(&selected_tool.executable);
+        wrapped
+    } else {
+        Command::new(&selected_tool.executable)
+    };
     command.args(args).current_dir(project);
     command.env("RS_INFRA_PROJECT_ROOT", project);
     command.env("RS_INFRA_CACHE_DIR", cache.parent().unwrap_or(&cache));
@@ -134,6 +156,56 @@ pub fn run_latest(project: &Path, tool: &str, args: &[String]) -> Result<i32> {
         .status()
         .with_context(|| format!("failed to start {}", selected.name))?;
     Ok(status.code().unwrap_or(1))
+}
+
+/// Selects local project workloads that should acquire a Cargo slot.
+///
+/// # Parameters
+///
+/// - `tool`: Resolved infrastructure tool name.
+/// - `args`: Arguments forwarded to the tool.
+fn uses_cargo_runner(tool: &str, args: &[String]) -> bool {
+    cfg!(target_os = "linux")
+        && !env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true")
+        && !env::var_os("RS_INFRA_CARGO_RUN").is_some_and(|value| value == "0")
+        && !env::var_os("RS_INFRA_REUSE_CARGO_TARGET_DIR").is_some_and(|value| value == "1")
+        && env::var_os("CARGO_RUN_ACTIVE").is_none()
+        && tool != CARGO_RUNNER.name
+        && !args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
+        && if tool == "rs-infra-ci" {
+            args.iter().any(|arg| matches!(arg.as_str(), "check" | "run"))
+        } else {
+            !args.iter().any(|arg| arg == "plan")
+        }
+}
+
+/// Locates a preinstalled runner before changing the command's directory.
+fn cargo_runner_on_path() -> Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(path) = env::var_os("PATH") else {
+        return Ok(None);
+    };
+    let cwd = env::current_dir()?;
+    Ok(env::split_paths(&path)
+        .map(|part| cwd.join(part).join(CARGO_RUNNER.name))
+        .find(|candidate| {
+            let executable = candidate.metadata().is_ok_and(|metadata| {
+                #[cfg(unix)]
+                let executable = metadata.permissions().mode() & 0o111 != 0;
+                #[cfg(not(unix))]
+                let executable = true;
+                metadata.is_file() && executable
+            });
+            executable
+                && Command::new(candidate).arg("--help").output().is_ok_and(|output| {
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("cargo-run exec -- COMMAND")
+                })
+        }))
 }
 
 /// Resolves and builds every supported tool without changing the project tree.
@@ -277,6 +349,9 @@ fn is_git_checkout(source: &Path) -> bool {
 ///
 /// - `name`: executable name registered in the supported tool list.
 fn find_tool(name: &str) -> Result<Tool> {
+    if name == CARGO_RUNNER.name {
+        return Ok(CARGO_RUNNER);
+    }
     TOOLS
         .iter()
         .copied()
@@ -337,26 +412,37 @@ fn ensure_built(tool: Tool, revision: &str, source_dir: &Path, tool_cache: &Path
     if !manifest.is_file() {
         bail!("{} at {revision} has no Cargo.toml", tool.name);
     }
-    let target_dir = match env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-        Some(path) if path.is_absolute() => path,
-        Some(path) => env::current_dir()?.join(path),
-        None => tool_cache.join("target"),
+    let runner_home = (tool.name == CARGO_RUNNER.name).then(|| tool_cache.join("cargo-home"));
+    let target_dir = if runner_home.is_some() {
+        tool_cache.join("target")
+    } else {
+        match env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
+            Some(path) if path.is_absolute() => path,
+            Some(path) => env::current_dir()?.join(path),
+            None => tool_cache.join("target"),
+        }
+    };
+    let cargo = || {
+        let mut command = Command::new("cargo");
+        command.current_dir(source_dir).env("CARGO_TARGET_DIR", &target_dir);
+        if let Some(home) = &runner_home {
+            command
+                .env("CARGO_HOME", home)
+                .env("CARGO_BUILD_BUILD_DIR", &target_dir);
+        }
+        command
     };
     retry("fetch Cargo dependencies", || {
-        Command::new("cargo")
+        cargo()
             .args(["fetch", "--locked", "--manifest-path"])
             .arg(&manifest)
-            .env("CARGO_TARGET_DIR", &target_dir)
-            .current_dir(source_dir)
             .output()
             .context("failed to start cargo fetch")
     })?;
-    let output = Command::new("cargo")
+    let output = cargo()
         .args(["build", "--release", "--locked", "--offline", "--manifest-path"])
         .arg(&manifest)
         .args(["--package", tool.package, "--bin", tool.name])
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .current_dir(source_dir)
         .output()
         .context("failed to start cargo build")?;
     if !output.status.success() {
@@ -611,6 +697,43 @@ mod tests {
     use super::find_tool;
     use super::invocation_bin_dir;
     use super::is_git_checkout;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_cargo_slot_policy_disables_installation_under_github_actions() {
+        const CHILD: &str = "RS_INFRA_TEST_CARGO_RUNNER_POLICY";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let tool = super::find_tool("cargo-run").expect("runner descriptor");
+            assert_eq!(tool.package, "qubit-infra-cargo");
+            assert_eq!(tool.repository, "rs-infra-cargo");
+            let command = ["collect".to_owned()];
+            assert_eq!(super::uses_cargo_runner("rs-infra-coverage", &command), mode == "local");
+            if mode == "local" {
+                assert!(super::uses_cargo_runner("rs-infra-ci", &["check".to_owned()]));
+                assert!(!super::uses_cargo_runner("rs-infra-ci", &["plan".to_owned()]));
+                assert!(!super::uses_cargo_runner("cargo-run", &command));
+                assert!(!super::uses_cargo_runner("rs-infra-coverage", &["--help".to_owned()]));
+                assert!(super::cargo_runner_on_path().expect("find runner").is_none());
+            }
+            return;
+        }
+        for (mode, github) in [("local", "false"), ("github", "true")] {
+            let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "runtime::tests::test_cargo_slot_policy_disables_installation_under_github_actions",
+                ])
+                .env(CHILD, mode)
+                .env("GITHUB_ACTIONS", github)
+                .env_remove("PATH")
+                .env_remove("RS_INFRA_CARGO_RUN")
+                .env_remove("RS_INFRA_REUSE_CARGO_TARGET_DIR")
+                .env_remove("CARGO_RUN_ACTIVE")
+                .output()
+                .expect("run policy test");
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        }
+    }
 
     #[test]
     fn test_find_tool_identifies_platform_source_package_and_binary() {

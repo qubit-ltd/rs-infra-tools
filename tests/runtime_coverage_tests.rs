@@ -105,12 +105,23 @@ for argument in "$@"; do
 done
 mkdir -p "$target_dir/release"
 if [ "${FIXTURE_CARGO_NO_BINARY:-}" = yes ]; then exit 0; fi
+if [ "$binary" = cargo-run ]; then
+cat > "$target_dir/release/$binary" <<'RUNNER'
+#!/bin/sh
+if [ "$1" = --help ]; then echo "cargo-run exec -- COMMAND"; exit 0; fi
+[ "$1" = exec ] && [ "$2" = -- ] || exit 64
+printf '%s\n' "$*" >> "$FIXTURE_RUNNER_LOG"
+shift 2
+exec "$@"
+RUNNER
+else
 cat > "$target_dir/release/$binary" <<'TOOL'
 #!/bin/sh
 printf '%s\n' "$*" > "$FIXTURE_TOOL_LOG"
 printf '%s\n' "$PATH" > "$FIXTURE_TOOL_PATH"
 exit "${FIXTURE_TOOL_EXIT:-0}"
 TOOL
+fi
 chmod +x "$target_dir/release/$binary"
 bin_dir=${FIXTURE_PUBLISH_DIR:-$(dirname "$target_dir")/bin}
 case "${FIXTURE_PUBLISH_FAILURE:-}" in
@@ -141,6 +152,8 @@ esac
             .env("FIXTURE_GIT_LOG", self.root.path().join("git.log"))
             .env("FIXTURE_RETRY_MARKER", self.root.path().join("retry.once"))
             .env("FIXTURE_CARGO_LOG", self.root.path().join("cargo.log"))
+            .env("RS_INFRA_CARGO_RUN", "0")
+            .env("FIXTURE_RUNNER_LOG", self.root.path().join("runner.log"))
             .env("FIXTURE_TOOL_LOG", self.root.path().join("tool.log"))
             .env("FIXTURE_TOOL_PATH", self.root.path().join("tool-path.log"))
             .env("CARGO_TARGET_DIR", self.root.path().join("child-target"))
@@ -690,6 +703,51 @@ fn test_prewarm_reports_checkout_and_build_failures_without_network_access() {
             String::from_utf8_lossy(&output.stderr).contains(expected),
             "{variable}: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_managed_tool_installs_the_runner_locally_and_skips_it_on_github_actions() {
+    for (github, expected) in [("false", true), ("true", false)] {
+        let fixture = Fixture::new();
+        write_executable(
+            &fixture.root.path().join("fake-bin/rustc"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = -vV ]; then echo 'host: {}'; else echo 'rustc 1.94.0'; fi\n",
+                host_target()
+            ),
+        );
+        let project = fixture.root.path().join("project");
+        let output = fixture
+            .command(&[
+                "latest",
+                "--project",
+                project.to_str().unwrap(),
+                "--tool",
+                "rs-infra-coverage",
+                "--",
+                "collect",
+            ])
+            .env(
+                "PATH",
+                std::env::join_paths([fixture.root.path().join("fake-bin"), "/usr/bin".into(), "/bin".into()]).unwrap(),
+            )
+            .env("GITHUB_ACTIONS", github)
+            .env_remove("RS_INFRA_CARGO_RUN")
+            .env_remove("RS_INFRA_REUSE_CARGO_TARGET_DIR")
+            .env_remove("CARGO_RUN_ACTIVE")
+            .env("RS_INFRA_SHARED_ROOT", fixture.manager())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let clones = fs::read_to_string(fixture.root.path().join("git.log")).unwrap();
+        assert_eq!(clones.contains("rs-infra-cargo.git"), expected, "{clones}");
+        assert_eq!(fixture.root.path().join("runner.log").is_file(), expected);
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("tool.log")).unwrap().trim(),
+            "collect"
         );
     }
 }
