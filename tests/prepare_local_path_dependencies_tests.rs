@@ -58,6 +58,100 @@ fn test_local_path_dependencies_are_pinned_and_strictly_checked() {
 }
 
 #[test]
+fn test_cold_branch_checkout_uses_the_parent_bash_with_manifest_metadata() {
+    let directory = tempdir().expect("temporary directory");
+    let project = directory.path().join("project");
+    let source = directory.path().join("source");
+    let bin = directory.path().join("bin");
+    fs::create_dir_all(project.join(".infra/ci")).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+
+    git(&source, &["init", "-b", "configured-branch"]);
+    git(&source, &["config", "user.email", "test@example.invalid"]);
+    git(&source, &["config", "user.name", "Test"]);
+    fs::create_dir_all(source.join("pkg")).unwrap();
+    fs::write(
+        source.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pkg\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        source.join("pkg/Cargo.toml"),
+        "[package]\nname = \"fixture-dependency\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    git(&source, &["add", "."]);
+    git(&source, &["commit", "-m", "fixture"]);
+    let expected_sha = git_output(&source, &["rev-parse", "HEAD"]);
+
+    fs::write(
+        project.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"fixture-project\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfixture-dependency = {{ path = \"../dependency/pkg\" }}\n\n[workspace.metadata.rs-infra.path-dependencies.\"../dependency\"]\ngit = \"{}\"\nbranch = \"configured-branch\"\n",
+            source.display()
+        ),
+    )
+    .unwrap();
+    write_config(
+        &project,
+        "../dependency",
+        source.to_str().unwrap(),
+        REVISION,
+    );
+    write_executable(
+        &bin.join("bash"),
+        "#!/usr/bin/env bash\necho 'wrong PATH bash was invoked' >&2\nexit 91\n",
+    );
+
+    let real_bash = Command::new("which")
+        .arg("bash")
+        .output()
+        .expect("locate parent bash");
+    assert!(real_bash.status.success());
+    let real_bash = String::from_utf8(real_bash.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let output = Command::new(&real_bash)
+        .arg(helper_script())
+        .env("PATH", prepend_path(&bin))
+        .env("RS_INFRA_PROJECT_ROOT", &project)
+        .env("RS_INFRA_SHARED_ROOT", env!("CARGO_MANIFEST_DIR"))
+        .env("RS_INFRA_CLEANUP_OWNER_PID", "test")
+        .env("RS_INFRA_NETWORK_MAX_ATTEMPTS", "1")
+        .output()
+        .expect("run dependency preparation with explicit parent bash");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let output_text = format!("{}{}", String::from_utf8_lossy(&output.stdout), stderr);
+    assert!(
+        !output_text.contains("wrong PATH bash was invoked"),
+        "{output_text}"
+    );
+    assert!(
+        output_text.contains("branch=configured-branch"),
+        "{output_text}"
+    );
+    assert!(
+        output_text.contains(&format!("commit={expected_sha}")),
+        "{output_text}"
+    );
+    assert!(project.join("../dependency/pkg/Cargo.toml").is_file());
+    assert_eq!(
+        git_output(
+            &directory.path().join("dependency"),
+            &["branch", "--show-current"]
+        ),
+        "configured-branch"
+    );
+    assert_eq!(
+        git_output(&directory.path().join("dependency"), &["rev-parse", "HEAD"]),
+        expected_sha
+    );
+}
+
+#[test]
 fn test_existing_checkout_is_validated_in_prepare_and_locked_modes() {
     for mode in ["prepare", "--check-locked"] {
         for (case, head, origin, dirty, expected_error) in [

@@ -20,7 +20,14 @@ case "$mode:$#" in
                 echo "error: Python 3.11 or later is required to prepare Cargo path dependencies" >&2
                 exit 2
             fi
-            "$python_cmd" "$script_dir/prepare-cargo-path-dependencies.py" "$project_root" "${BASH_SOURCE[0]}"
+            bash_executable=$(command -v "$BASH")
+            case "$(uname -s)" in
+                MINGW* | MSYS* | CYGWIN*)
+                    bash_executable=$(cygpath -aw "$bash_executable")
+                    [[ "$bash_executable" == *.exe ]] || bash_executable="${bash_executable}.exe"
+                    ;;
+            esac
+            "$python_cmd" "$script_dir/prepare-cargo-path-dependencies.py" "$project_root" "${BASH_SOURCE[0]}" "$bash_executable"
             exit
         fi
         ;;

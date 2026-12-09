@@ -20,7 +20,7 @@ def dependency_tables(manifest):
     yield manifest.get("replace", {})
 
 
-def prepare(project, checkout_script):
+def prepare(project, checkout_script, bash_executable):
     pending = [(project, project / "Cargo.toml", {})]
     visited = set()
     while pending:
@@ -83,7 +83,7 @@ def prepare(project, checkout_script):
                     if branch is not None:
                         arguments = ["--checkout-branch", destination, url, branch, package_relative]
                     subprocess.run(
-                        ["bash", str(checkout_script), *arguments],
+                        [bash_executable, str(checkout_script), *arguments],
                         check=True,
                     )
                     if not dependency_manifest.is_file():
@@ -182,6 +182,6 @@ def canonical_repository_url(url):
 
 if __name__ == "__main__":
     try:
-        prepare(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+        prepare(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3])
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         sys.exit(f"error: preparing Cargo path dependencies: {error}")
