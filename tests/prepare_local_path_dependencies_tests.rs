@@ -115,7 +115,8 @@ fn test_cold_branch_checkout_uses_the_parent_bash_with_manifest_metadata() {
         .to_owned();
     let spaced_bash_directory = directory.path().join("bash executable");
     fs::create_dir_all(&spaced_bash_directory).unwrap();
-    let spaced_bash = spaced_bash_directory.join("bash");
+    let spaced_bash_name = format!("bash{}", std::env::consts::EXE_SUFFIX);
+    let spaced_bash = spaced_bash_directory.join(spaced_bash_name);
     fs::copy(&real_bash, &spaced_bash).expect("copy Bash to a path containing spaces");
     let output = Command::new(&spaced_bash)
         .arg(helper_script())
