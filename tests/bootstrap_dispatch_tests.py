@@ -1788,7 +1788,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             (script_dir / "ci-check.sh").chmod(0o755)
             (project / ".infra/bootstrap.sh").write_text(
                 "#!/usr/bin/env bash\n"
-                'printf "bootstrap:%s\\n" "$*" >> "$CALL_LOG"\n'
+                'printf "bootstrap:%s:%s\\n" "$*" "${_RS_INFRA_CI_CHECK_LOCK_WRAPPED:-unset}" >> "$CALL_LOG"\n'
             )
             (project / ".infra/bootstrap.sh").chmod(0o755)
             worker = project / "worker"
@@ -1801,7 +1801,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                 stub = bin_dir / executable
                 stub.write_text(
                     "#!/usr/bin/env bash\n"
-                    f'printf "{label}:%s:%s\\n" "$PWD" "$*" >> "$CALL_LOG"\n'
+                    f'printf "{label}:%s:%s:%s\\n" "$PWD" "$*" "${{_RS_INFRA_CI_CHECK_LOCK_WRAPPED:-unset}}" >> "$CALL_LOG"\n'
                 )
                 stub.chmod(0o755)
 
@@ -1817,9 +1817,9 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertEqual(
                 calls.read_text().splitlines(),
                 [
-                    f"corepack:{worker}:pnpm install --frozen-lockfile --ignore-scripts",
-                    f"corepack:{worker}:pnpm run build:test-worker",
-                    "bootstrap:.infra/bin/ci-check.sh --dry-run",
+                    f"corepack:{worker}:pnpm install --frozen-lockfile --ignore-scripts:unset",
+                    f"corepack:{worker}:pnpm run build:test-worker:unset",
+                    "bootstrap:.infra/bin/ci-check.sh --dry-run:unset",
                 ],
             )
 
