@@ -6,8 +6,6 @@ project_root=${RS_INFRA_PROJECT_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
 shared_root=${RS_INFRA_SHARED_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
 checkout_branch=
 checkout_package=
-source "$shared_root/.infra/lib/cleanup-build-artifacts.sh"
-source "$shared_root/.infra/lib/network-retry.sh"
 config="$project_root/.infra/ci/local-path-dependencies.tsv"
 mode=${1:-prepare}
 case "$mode:$#" in
@@ -35,6 +33,14 @@ case "$mode:$#" in
         --checkout-branch:4 | --checkout-branch:5) ;;
     *) echo "usage: $0 [--check-locked]" >&2; exit 2 ;;
 esac
+
+# Locked validation is read-only and must not register the generic EXIT cleanup
+# trap, which can remove build outputs from the consumer project.
+if [[ "$mode" != --check-locked ]]; then
+    source "$shared_root/.infra/lib/cleanup-build-artifacts.sh"
+fi
+source "$shared_root/.infra/lib/network-retry.sh"
+
 if [[ "$mode" != --checkout-default && "$mode" != --checkout-branch && ! -f "$config" ]]; then
     [[ "$mode" != --check-locked ]] && exit 0
     echo "error: locked dependency list is missing: $config" >&2

@@ -1254,6 +1254,46 @@ class BootstrapDispatchTests(unittest.TestCase):
             )
             locked = self.run_git_pin_prepare(env, "--check-locked")
             self.assertEqual(locked.returncode, 0, locked.stdout + locked.stderr)
+
+            # The public consumer entry must keep build artifacts intact for
+            # both successful and failed locked validation.
+            sentinels = {
+                root / "project/target/infra/coverage/locked-check-sentinel": b"coverage bytes\x00\xff",
+                root / "project/target/debug/locked-check-sentinel": b"debug bytes\n",
+                root / "project/fuzz/target/locked-check-sentinel": b"fuzz bytes\n",
+            }
+            for path, contents in sentinels.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents)
+            locked_with_artifacts = self.run_git_pin_prepare(env, "--check-locked")
+            self.assertEqual(
+                locked_with_artifacts.returncode,
+                0,
+                locked_with_artifacts.stdout + locked_with_artifacts.stderr,
+            )
+            for path, contents in sentinels.items():
+                self.assertEqual(path.read_bytes(), contents, f"changed sentinel: {path}")
+
+            config = root / "project/.infra/ci/local-path-dependencies.tsv"
+            config_text = config.read_text(encoding="utf-8")
+            expected_revision = repos["rs-operation"][1]
+            wrong_revision = "0" * 40
+            config.write_text(
+                config_text.replace(
+                    f"../deps/rs-operation\thttps://github.com/qubit-ltd/rs-operation.git\t{expected_revision}",
+                    f"../deps/rs-operation\thttps://github.com/qubit-ltd/rs-operation.git\t{wrong_revision}",
+                ),
+                encoding="utf-8",
+            )
+            mismatched_locked = self.run_git_pin_prepare(env, "--check-locked")
+            self.assertNotEqual(mismatched_locked.returncode, 0)
+            self.assertIn("HEAD mismatch", mismatched_locked.stderr)
+            self.assertIn(expected_revision, mismatched_locked.stderr)
+            self.assertIn(wrong_revision, mismatched_locked.stderr)
+            for path, contents in sentinels.items():
+                self.assertEqual(path.read_bytes(), contents, f"changed sentinel: {path}")
+
+            config.write_text(config_text, encoding="utf-8")
             (checkout / ".unexpected").write_text("dirty", encoding="utf-8")
             dirty = self.run_git_pin_prepare(env, "--check-locked")
             self.assertNotEqual(dirty.returncode, 0)
