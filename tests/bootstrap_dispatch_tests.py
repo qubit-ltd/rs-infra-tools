@@ -1823,6 +1823,142 @@ class BootstrapDispatchTests(unittest.TestCase):
                 ],
             )
 
+    def test_ci_check_lock_does_not_follow_background_descendants(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-ci-lock-child-") as temp:
+            root = Path(temp)
+            project = root / "project"
+            script_dir = project / ".infra/bin"
+            script_dir.mkdir(parents=True)
+            script = script_dir / "ci-check.sh"
+            shutil.copyfile(REPO / "assets/project-bootstrap/files/.infra/bin/ci-check.sh", script)
+            script.chmod(0o755)
+            ready = root / "child-ready"
+            release = root / "child-release"
+            entry_release = root / "entry-release"
+            child_done = root / "child-done"
+            inherited = root / "child-inherited-lock"
+            bootstrap = project / ".infra/bootstrap.sh"
+            bootstrap.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "${SPAWN_BLOCKED_DESCENDANT:-0}" == 1 ]]; then\n'
+                '  ( if [[ -e "/proc/$$/fd/9" && "$(readlink "/proc/$$/fd/9")" == "$LOCK_PATH" ]]; then touch "$INHERITED_MARKER"; fi;\n'
+                '    touch "$CHILD_READY"; while [[ ! -e "$CHILD_RELEASE" ]]; do sleep 0.02; done; touch "$CHILD_DONE"\n'
+                '  ) >/dev/null 2>&1 &\n'
+                'fi\n'
+                'if [[ "${SPAWN_BLOCKED_DESCENDANT:-0}" == 1 ]]; then while [[ ! -e "$ENTRY_RELEASE" ]]; do sleep 0.02; done; fi\n'
+                'exit "${BOOTSTRAP_EXIT_STATUS:-0}"\n',
+                encoding="utf-8",
+            )
+            bootstrap.chmod(0o755)
+            lock_path = project / ".infra/ci-check.pid.lock"
+            env = os.environ | {
+                "CHILD_READY": str(ready),
+                "CHILD_RELEASE": str(release),
+                "ENTRY_RELEASE": str(entry_release),
+                "CHILD_DONE": str(child_done),
+                "INHERITED_MARKER": str(inherited),
+                "LOCK_PATH": str(lock_path),
+                "RUNNER_ENVIRONMENT": "local",
+            }
+            output = root / "first-output"
+            for failure_status in (0, 23):
+                with self.subTest(failure_status=failure_status):
+                    ready.unlink(missing_ok=True)
+                    release.unlink(missing_ok=True)
+                    entry_release.unlink(missing_ok=True)
+                    child_done.unlink(missing_ok=True)
+                    inherited.unlink(missing_ok=True)
+                    first_env = env | {
+                        "SPAWN_BLOCKED_DESCENDANT": "1",
+                        "BOOTSTRAP_EXIT_STATUS": str(failure_status),
+                    }
+                    with output.open("w+") as stdout:
+                        first = subprocess.Popen(
+                            ["bash", str(script), "--fixture-arg"], env=first_env,
+                            stdout=stdout, stderr=subprocess.STDOUT, text=True,
+                        )
+                        try:
+                            deadline = time.monotonic() + 5
+                            while not ready.exists() and time.monotonic() < deadline:
+                                time.sleep(0.02)
+                            self.assertTrue(ready.exists(), "bootstrap descendant did not become ready")
+                            blocked = subprocess.run(
+                                ["bash", str(script), "--competing"], env=env,
+                                capture_output=True, text=True, timeout=3,
+                            )
+                            self.assertEqual(blocked.returncode, 1, blocked.stdout + blocked.stderr)
+                            self.assertIn("CI is already running for this crate", blocked.stderr)
+                            entry_release.touch()
+                            self.assertEqual(first.wait(timeout=5), failure_status, output.read_text())
+                            self.assertFalse(inherited.exists(), "background descendant inherited the local lock FD")
+                            self.assertFalse(child_done.exists(), "background descendant should still be alive")
+                            retry = subprocess.run(
+                                ["bash", str(script), "--retry"], env=env,
+                                capture_output=True, text=True, timeout=3,
+                            )
+                            self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                            self.assertFalse(child_done.exists(), "descendant should remain alive until explicit release")
+                        finally:
+                            entry_release.touch()
+                            release.touch()
+                            if first.poll() is None:
+                                first.wait(timeout=3)
+                            if ready.exists():
+                                deadline = time.monotonic() + 3
+                                while not child_done.exists() and time.monotonic() < deadline:
+                                    time.sleep(0.02)
+                                self.assertTrue(child_done.exists(), "background descendant did not stop after release")
+
+    def test_ci_check_managed_runner_skips_local_lock_and_uses_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-ci-managed-") as temp:
+            root = Path(temp)
+            project = root / "project"
+            script_dir = project / ".infra/bin"
+            script_dir.mkdir(parents=True)
+            script = script_dir / "ci-check.sh"
+            shutil.copyfile(REPO / "assets/project-bootstrap/files/.infra/bin/ci-check.sh", script)
+            script.chmod(0o755)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            worker = project / "worker"
+            worker.mkdir()
+            (worker / "package.json").write_text('{"scripts":{"build:test-worker":"build fixture"}}\n', encoding="utf-8")
+            for executable in ("node", "corepack"):
+                stub = bin_dir / executable
+                stub.write_text(
+                    '#!/usr/bin/env bash\nprintf "' + executable + ':%s:%s\\n" "$PWD" "$*" >> "$CALLS"\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+            calls = root / "calls"
+            bootstrap = project / ".infra/bootstrap.sh"
+            bootstrap.write_text(
+                '#!/usr/bin/env bash\nprintf "bootstrap:%s\\n" "$*" >> "$CALLS"\n',
+                encoding="utf-8",
+            )
+            bootstrap.chmod(0o755)
+            env = os.environ | {
+                "RUNNER_ENVIRONMENT": "github-hosted",
+                "CALLS": str(calls),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            }
+
+            result = subprocess.run(
+                ["bash", str(script), "--managed-arg"], env=env,
+                capture_output=True, text=True, timeout=3,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                calls.read_text().splitlines(),
+                [
+                    f"corepack:{worker}:pnpm install --frozen-lockfile --ignore-scripts",
+                    f"corepack:{worker}:pnpm run build:test-worker",
+                    "bootstrap:.infra/bin/ci-check.sh --managed-arg",
+                ],
+            )
+            self.assertFalse((project / ".infra/ci-check.pid.lock").exists())
+
     def test_alignment_runs_strict_clippy_and_propagates_failure(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-align-clippy-") as temp:
             root = Path(temp)
