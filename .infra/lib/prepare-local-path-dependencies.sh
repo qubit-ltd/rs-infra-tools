@@ -8,6 +8,13 @@ checkout_branch=
 checkout_package=
 config="$project_root/.infra/ci/local-path-dependencies.tsv"
 mode=${1:-prepare}
+
+# Register cleanup before the prepare fast path can run Python and exit. Locked checks
+# are the only mode that must remain read-only.
+if [[ "$mode:$#" != --check-locked:1 ]]; then
+    source "$shared_root/.infra/lib/cleanup-build-artifacts.sh"
+fi
+
 case "$mode:$#" in
     prepare:0)
         if [[ -f "$project_root/Cargo.toml" ]]; then
@@ -34,11 +41,6 @@ case "$mode:$#" in
     *) echo "usage: $0 [--check-locked]" >&2; exit 2 ;;
 esac
 
-# Locked validation is read-only and must not register the generic EXIT cleanup
-# trap, which can remove build outputs from the consumer project.
-if [[ "$mode" != --check-locked ]]; then
-    source "$shared_root/.infra/lib/cleanup-build-artifacts.sh"
-fi
 source "$shared_root/.infra/lib/network-retry.sh"
 
 if [[ "$mode" != --checkout-default && "$mode" != --checkout-branch && ! -f "$config" ]]; then

@@ -87,6 +87,10 @@ class BootstrapDispatchTests(unittest.TestCase):
         git("init", "--bare", str(manager_remote))
         git("init", str(manager_work))
         (manager_work / ".infra/lib").mkdir(parents=True)
+        (manager_work / ".infra/lib/prepare-cargo-path-dependencies.py").write_text(
+            (REPO / ".infra/lib/prepare-cargo-path-dependencies.py").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
         (manager_work / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
         for name in ("cleanup-build-artifacts.sh", "network-retry.sh", "prepare-local-path-dependencies.sh"):
             shutil.copyfile(REPO / ".infra/lib" / name, manager_work / ".infra/lib" / name)
@@ -1294,6 +1298,19 @@ class BootstrapDispatchTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), contents, f"changed sentinel: {path}")
 
             config.write_text(config_text, encoding="utf-8")
+            (root / "project/Cargo.toml").write_text(
+                "[workspace]\nmembers = []\n",
+                encoding="utf-8",
+            )
+            ordinary_prepare = self.run_git_pin_prepare(env)
+            self.assertEqual(
+                ordinary_prepare.returncode,
+                0,
+                ordinary_prepare.stdout + ordinary_prepare.stderr,
+            )
+            for path in sentinels:
+                self.assertFalse(path.exists(), f"ordinary prepare did not clean: {path}")
+
             (checkout / ".unexpected").write_text("dirty", encoding="utf-8")
             dirty = self.run_git_pin_prepare(env, "--check-locked")
             self.assertNotEqual(dirty.returncode, 0)
