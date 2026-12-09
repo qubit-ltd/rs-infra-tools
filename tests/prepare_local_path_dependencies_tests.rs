@@ -113,7 +113,11 @@ fn test_cold_branch_checkout_uses_the_parent_bash_with_manifest_metadata() {
         .unwrap()
         .trim()
         .to_owned();
-    let output = Command::new(&real_bash)
+    let spaced_bash_directory = directory.path().join("bash executable");
+    fs::create_dir_all(&spaced_bash_directory).unwrap();
+    let spaced_bash = spaced_bash_directory.join("bash");
+    fs::copy(&real_bash, &spaced_bash).expect("copy Bash to a path containing spaces");
+    let output = Command::new(&spaced_bash)
         .arg(helper_script())
         .env("PATH", prepend_path(&bin))
         .env("RS_INFRA_PROJECT_ROOT", &project)
