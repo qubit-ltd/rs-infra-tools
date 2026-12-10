@@ -41,6 +41,22 @@ case "$mode:$#" in
     *) echo "usage: $0 [--check-locked]" >&2; exit 2 ;;
 esac
 
+if [[ "$mode" == --check-locked && -f "$project_root/Cargo.toml" ]]; then
+    python_cmd=${RS_INFRA_PYTHON:-python3}
+    if ! "$python_cmd" -c 'import tomllib' 2>/dev/null; then
+        echo "error: Python 3.11 or later is required to check Cargo path dependencies" >&2
+        exit 2
+    fi
+    bash_executable=$(command -v "$BASH")
+    set +e
+    "$python_cmd" "$script_dir/prepare-cargo-path-dependencies.py" "$project_root" "${BASH_SOURCE[0]}" "$bash_executable" --check-locked
+    metadata_status=$?
+    set -e
+    if (( metadata_status != 3 )); then
+        exit "$metadata_status"
+    fi
+fi
+
 source "$shared_root/.infra/lib/network-retry.sh"
 
 if [[ "$mode" != --checkout-default && "$mode" != --checkout-branch && ! -f "$config" ]]; then
