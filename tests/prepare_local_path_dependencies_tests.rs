@@ -71,11 +71,7 @@ fn test_cold_branch_checkout_uses_the_parent_bash_with_manifest_metadata() {
     git(&source, &["config", "user.email", "test@example.invalid"]);
     git(&source, &["config", "user.name", "Test"]);
     fs::create_dir_all(source.join("pkg")).unwrap();
-    fs::write(
-        source.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"pkg\"]\n",
-    )
-    .unwrap();
+    fs::write(source.join("Cargo.toml"), "[workspace]\nmembers = [\"pkg\"]\n").unwrap();
     fs::write(
         source.join("pkg/Cargo.toml"),
         "[package]\nname = \"fixture-dependency\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -93,26 +89,15 @@ fn test_cold_branch_checkout_uses_the_parent_bash_with_manifest_metadata() {
         ),
     )
     .unwrap();
-    write_config(
-        &project,
-        "../dependency",
-        source.to_str().unwrap(),
-        REVISION,
-    );
+    write_config(&project, "../dependency", source.to_str().unwrap(), REVISION);
     write_executable(
         &bin.join("bash"),
         "#!/usr/bin/env bash\necho 'wrong PATH bash was invoked' >&2\nexit 91\n",
     );
 
-    let real_bash = Command::new("which")
-        .arg("bash")
-        .output()
-        .expect("locate parent bash");
+    let real_bash = Command::new("which").arg("bash").output().expect("locate parent bash");
     assert!(real_bash.status.success());
-    let real_bash = String::from_utf8(real_bash.stdout)
-        .unwrap()
-        .trim()
-        .to_owned();
+    let real_bash = String::from_utf8(real_bash.stdout).unwrap().trim().to_owned();
     let spaced_bash_directory = directory.path().join("bash executable");
     fs::create_dir_all(&spaced_bash_directory).unwrap();
     let spaced_bash_name = format!("bash{}", std::env::consts::EXE_SUFFIX);
@@ -130,24 +115,12 @@ fn test_cold_branch_checkout_uses_the_parent_bash_with_manifest_metadata() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let output_text = format!("{}{}", String::from_utf8_lossy(&output.stdout), stderr);
-    assert!(
-        !output_text.contains("wrong PATH bash was invoked"),
-        "{output_text}"
-    );
-    assert!(
-        output_text.contains("branch=configured-branch"),
-        "{output_text}"
-    );
-    assert!(
-        output_text.contains(&format!("commit={expected_sha}")),
-        "{output_text}"
-    );
+    assert!(!output_text.contains("wrong PATH bash was invoked"), "{output_text}");
+    assert!(output_text.contains("branch=configured-branch"), "{output_text}");
+    assert!(output_text.contains(&format!("commit={expected_sha}")), "{output_text}");
     assert!(project.join("../dependency/pkg/Cargo.toml").is_file());
     assert_eq!(
-        git_output(
-            &directory.path().join("dependency"),
-            &["branch", "--show-current"]
-        ),
+        git_output(&directory.path().join("dependency"), &["branch", "--show-current"]),
         "configured-branch"
     );
     assert_eq!(
