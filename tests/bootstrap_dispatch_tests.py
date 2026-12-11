@@ -153,7 +153,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=30,
         )
 
-    def make_coverage_fixture(self, root: Path, hook: bool = True) -> tuple[Path, dict[str, str], Path]:
+    def make_coverage_fixture(self, root: Path) -> tuple[Path, dict[str, str], Path]:
         project = root / "project"
         shared = root / "shared"
         (project / ".infra/bin").mkdir(parents=True)
@@ -184,14 +184,6 @@ class BootstrapDispatchTests(unittest.TestCase):
         for path in (shared / ".infra/lib/prepare-local-path-dependencies.sh",
                      shared / ".infra/lib/coverage-report.sh", cleanup):
             path.chmod(0o755)
-        hook_path = project / ".infra/project-coverage-check.local.sh"
-        if hook:
-            hook_path.write_text(
-                '#!/usr/bin/env bash\n'
-                'printf "hook:%s:%s\\n" "$1" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
-                'exit "${HOOK_EXIT_STATUS:-0}"\n', encoding="utf-8"
-            )
-            hook_path.chmod(0o755)
         manager = root / "manager"
         manager.write_text(
             '#!/usr/bin/env bash\n'
@@ -212,7 +204,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             'fi\n'
             'if [[ "${RUN_NESTED_COVERAGE:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
             '  if [[ -n "${NESTED_SEED_SYMLINK:-}" ]]; then ln -s "$NESTED_SEED_SYMLINK" "$RS_INFRA_PROJECT_ROOT/coverage.json"; touch "$RS_INFRA_PROJECT_ROOT/.coverage-link-created"; fi\n'
-            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --check-project-files --nested; nested_status=$?\n'
+            '  bash "$RS_INFRA_PROJECT_ROOT/.infra/bootstrap.sh" .infra/bin/coverage.sh --nested; nested_status=$?\n'
             '  [[ "${NESTED_EXIT_STATUS_PROPAGATE:-0}" != 1 ]] || exit "$nested_status"\n'
             'fi\n'
             'if [[ "${RUN_NESTED_NO_REPORT:-0}" == 1 && "$*" == *rs-infra-ci* ]]; then\n'
@@ -244,21 +236,14 @@ class BootstrapDispatchTests(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=10,
         )
 
-    def test_coverage_flag_is_consumed_and_direct_transaction_runs_hook_under_lock(self) -> None:
+    def test_coverage_rejects_legacy_project_hook_flag_before_collection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-hook-") as temp:
             root = Path(temp)
             project, env, call_log = self.make_coverage_fixture(root)
-            old_report = project / "coverage.json"
-            old_report.write_text("old-report\n", encoding="utf-8")
-            result = self.run_coverage_entry(project, env, "coverage", "--check-project-files", "--custom")
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(old_report.read_text(encoding="utf-8"), "fresh-report\n")
-            calls = call_log.read_text(encoding="utf-8").splitlines()
-            manager_call = next(line for line in calls if line.startswith("manager:"))
-            self.assertIn("--custom", manager_call)
-            self.assertNotIn("--check-project-files", manager_call)
-            self.assertTrue(all(line.endswith(":locked") for line in calls if line.startswith(("manager:", "report:", "hook:"))))
-            self.assertTrue(any(line.startswith(f"hook:{old_report}:") for line in calls))
+            result = self.run_coverage_entry(project, env, "coverage", "--check-project-files")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("unsupported legacy option --check-project-files", result.stderr)
+            self.assertFalse(call_log.exists(), "legacy option must be rejected before collection")
             self.assertFalse((project / "target/infra/coverage-run.lock").exists())
 
     def test_coverage_lock_conflict_preserves_report_and_blocks_collection(self) -> None:
@@ -270,7 +255,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             lock = project / "target/infra/coverage-run.lock"
             lock.mkdir(parents=True)
             (lock / "pid").write_text("99999999\n", encoding="utf-8")
-            result = self.run_coverage_entry(project, env, "coverage", "--check-project-files")
+            result = self.run_coverage_entry(project, env, "coverage")
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(str(lock), result.stderr)
             self.assertEqual(report.read_text(encoding="utf-8"), "keep-me\n")
@@ -294,9 +279,6 @@ class BootstrapDispatchTests(unittest.TestCase):
             )
             self.assertEqual(failed_collection_with_output.returncode, 23, failed_collection_with_output.stdout + failed_collection_with_output.stderr)
             self.assertEqual(report.read_text(encoding="utf-8"), "partial-report\n")
-            failed_hook = self.run_coverage_entry(project, env | {"HOOK_EXIT_STATUS": "17"}, "coverage", "--check-project-files")
-            self.assertEqual(failed_hook.returncode, 17, failed_hook.stdout + failed_hook.stderr)
-            self.assertEqual(report.read_text(encoding="utf-8"), "fresh-report\n")
             self.assertFalse((project / "target/infra/coverage-run.lock").exists())
 
     def test_coverage_parent_setup_failures_roll_back_and_retry(self) -> None:
@@ -607,21 +589,20 @@ class BootstrapDispatchTests(unittest.TestCase):
                 self.assertFalse((project / "target/infra/coverage-run.lock").exists())
                 self.assertEqual(list(project.glob(".coverage-run.*")), [])
 
-    def test_coverage_without_project_hook_still_collects_and_hook_option_requires_executable_hook(self) -> None:
+    def test_coverage_collects_without_project_callback(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-no-hook-") as temp:
             root = Path(temp)
-            project, env, call_log = self.make_coverage_fixture(root, hook=False)
+            project, env, call_log = self.make_coverage_fixture(root)
             result = self.run_coverage_entry(project, env, "coverage", "--plain")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((project / "coverage.json").read_text(encoding="utf-8"), "fresh-report\n")
-            self.assertFalse(any(line.startswith("hook:") for line in call_log.read_text(encoding="utf-8").splitlines()))
             call_log.unlink()
-            missing_hook = self.run_coverage_entry(project, env, "coverage", "--check-project-files")
-            self.assertEqual(missing_hook.returncode, 2)
-            self.assertIn("requires executable project hook", missing_hook.stderr)
+            rejected = self.run_coverage_entry(project, env, "coverage", "--check-project-files")
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn("unsupported legacy option --check-project-files", rejected.stderr)
             self.assertFalse(call_log.exists())
 
-    def test_ci_check_holds_transaction_for_nested_coverage_hook_and_competitors_fail_fast(self) -> None:
+    def test_ci_check_holds_transaction_for_nested_coverage_and_competitors_fail_fast(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-ci-coverage-lock-") as temp:
             root = Path(temp)
             project, env, call_log = self.make_coverage_fixture(root)
@@ -630,7 +611,6 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertEqual(ci.returncode, 0, ci.stdout + ci.stderr)
             lines = call_log.read_text(encoding="utf-8").splitlines()
             self.assertTrue(any(line.startswith("manager:") and "rs-infra-ci" in line and line.endswith(":locked") for line in lines))
-            self.assertTrue(any(line.startswith("hook:") and line.endswith(":locked") for line in lines))
             self.assertIn("cleanup:0", lines)
             self.assertFalse((project / "target/infra/coverage-run.lock").exists())
 
@@ -1833,7 +1813,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                     else:
                         self.assertFalse(keep.exists(), "legacy cleanup must remain active")
 
-    def test_ci_check_builds_declared_node_test_worker_before_rust_ci(self) -> None:
+    def test_ci_check_does_not_probe_project_scripts_for_worker_builds(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-ci-worker-") as temp:
             root = Path(temp)
             project = root / "project"
@@ -1874,8 +1854,6 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertEqual(
                 calls.read_text().splitlines(),
                 [
-                    f"corepack:{worker}:pnpm install --frozen-lockfile --ignore-scripts:unset",
-                    f"corepack:{worker}:pnpm run build:test-worker:unset",
                     "bootstrap:.infra/bin/ci-check.sh --dry-run:unset",
                 ],
             )
@@ -2008,11 +1986,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 calls.read_text().splitlines(),
-                [
-                    f"corepack:{worker}:pnpm install --frozen-lockfile --ignore-scripts",
-                    f"corepack:{worker}:pnpm run build:test-worker",
-                    "bootstrap:.infra/bin/ci-check.sh --managed-arg",
-                ],
+                ["bootstrap:.infra/bin/ci-check.sh --managed-arg"],
             )
             self.assertFalse((project / ".infra/ci-check.pid.lock").exists())
 
@@ -2090,7 +2064,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             for entrypoint in (
                 "align-ci", "ci-check", "coverage", "dependency-update",
                 "infra-tool", "prepare-local-path-dependencies", "update-dependencies-by-prefix",
-                "project-ci-check", "style-check",
+                "style-check",
             ):
                 shared_entrypoint = shared_bin / f"{entrypoint}.sh"
                 shared_entrypoint.write_text(
@@ -2254,7 +2228,6 @@ class BootstrapDispatchTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, f"{entrypoint}: {result.stdout}{result.stderr}")
                 self.assertEqual(call_log.read_text().splitlines(), [helper, *args], entrypoint)
 
-            # The project hook is optional; without one it succeeds, and it invokes the local override when present.
             call_log.unlink(missing_ok=True)
             result = subprocess.run(
                 ["bash", str(project_bootstrap), ".infra/bin/project-ci-check.sh"],
@@ -2263,20 +2236,9 @@ class BootstrapDispatchTests(unittest.TestCase):
                 capture_output=True,
                 timeout=3,
             )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            hook = project / ".infra/project-ci-check.local.sh"
-            hook.parent.mkdir(parents=True, exist_ok=True)
-            hook.write_text('#!/usr/bin/env bash\nprintf "project-hook\\n%s\\n" "$@" >> "$CALL_LOG"\n')
-            hook.chmod(0o755)
-            result = subprocess.run(
-                ["bash", str(project_bootstrap), ".infra/bin/project-ci-check.sh", "--ci-arg"],
-                env=env,
-                text=True,
-                capture_output=True,
-                timeout=3,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(call_log.read_text().splitlines(), ["project-hook", "--ci-arg"])
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("unsupported infrastructure entrypoint", result.stderr)
+            self.assertFalse(call_log.exists())
 
     def make_bootstrap_fixture(self, root: Path, bootstrap: Path) -> tuple[dict[str, str], str, Path]:
         """Build an isolated fake manager cache for exercising a bootstrap entrypoint."""

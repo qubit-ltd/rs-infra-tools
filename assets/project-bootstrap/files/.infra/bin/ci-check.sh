@@ -45,15 +45,4 @@ fi
 # The wrapper marker authorizes only this re-entry; do not pass it to children.
 unset _RS_INFRA_CI_CHECK_LOCK_WRAPPED
 
-worker_package="$project_root/worker/package.json"
-if [[ -f "$worker_package" ]] && grep -Eq '"build:test-worker"[[:space:]]*:' "$worker_package"; then
-    command -v node >/dev/null || { echo "error: Node.js is required to build the test worker" >&2; exit 1; }
-    command -v corepack >/dev/null || { echo "error: Corepack is required to build the test worker" >&2; exit 1; }
-    (
-        cd "$project_root/worker"
-        corepack pnpm install --frozen-lockfile --ignore-scripts
-        corepack pnpm run build:test-worker
-    )
-fi
-
 exec "$project_root/.infra/bootstrap.sh" .infra/bin/ci-check.sh "$@"

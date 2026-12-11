@@ -31,7 +31,15 @@ class ProjectBootstrapSyncTests(unittest.TestCase):
         )
         self.assertIn(".infra/ci/defaults.toml", manifest["retired_targets"])
         self.assertIn(".infra/style/exceptions.toml", manifest["retired_targets"])
+        self.assertIn(".infra/bin/project-ci-check.sh", manifest["retired_targets"])
         self.assertNotIn("style-exceptions-default", manifest["profiles"])
+        self.assertNotIn(
+            ".infra/bin/project-ci-check.sh",
+            {entry["target"] for entry in manifest["files"]},
+        )
+        ci_default = (PACKAGE / "files/config/ci-default").read_text(encoding="utf-8")
+        self.assertNotIn("project-hook", ci_default)
+        self.assertNotIn("hook =", ci_default)
         self.assertFalse((PACKAGE / "files/config/style-exceptions-default").exists())
         self.assertTrue(all(
             source.get("local") == "manager" or source["repository"].startswith("https://github.com/qubit-ltd/")
@@ -592,6 +600,20 @@ class ProjectBootstrapSyncTests(unittest.TestCase):
         result = self.run_sync("--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(path.read_text(), custom)
+        snapshot, drift = sync.project_state(self.project)
+        self.assertFalse(drift)
+        self.assertNotIn(target, snapshot["files"])
+
+    def test_upgrade_preserves_modified_retired_project_hook(self) -> None:
+        target = ".infra/bin/project-ci-check.sh"
+        path = self.install_old_managed_file(target, "#!/bin/sh\necho upstream hook\n")
+        local_script = "#!/bin/sh\necho project-owned checks\n"
+        path.write_text(local_script)
+
+        result = self.run_sync("--yes")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(path.read_text(), local_script)
         snapshot, drift = sync.project_state(self.project)
         self.assertFalse(drift)
         self.assertNotIn(target, snapshot["files"])

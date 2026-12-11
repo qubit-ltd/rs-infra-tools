@@ -24,7 +24,8 @@
   ],
   "retired_targets": [
     ".infra/ci/defaults.toml",
-    ".infra/style/exceptions.toml"
+    ".infra/style/exceptions.toml",
+    ".infra/bin/project-ci-check.sh"
   ],
   "removed_targets": [
     ".infra/ci/local-path-dependencies.tsv"
@@ -83,11 +84,6 @@
     {
       "source": "files/.infra/bin/prepare-local-path-dependencies.sh",
       "target": ".infra/bin/prepare-local-path-dependencies.sh",
-      "executable": true
-    },
-    {
-      "source": "files/.infra/bin/project-ci-check.sh",
-      "target": ".infra/bin/project-ci-check.sh",
       "executable": true
     },
     {

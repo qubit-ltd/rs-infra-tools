@@ -214,13 +214,6 @@ case "$entrypoint" in
     .infra/bin/prepare-local-path-dependencies.sh)
         exec "$shared_root/.infra/lib/prepare-local-path-dependencies.sh" "$@"
         ;;
-    .infra/bin/project-ci-check.sh)
-        project_hook="$project_root/.infra/project-ci-check.local.sh"
-        if [[ -x "$project_hook" ]]; then
-            exec "$project_hook" "$@"
-        fi
-        exit 0
-        ;;
     .infra/bin/style-check.sh)
         prepare_dependencies
         run_latest rs-infra-style --project "$project_root" check "$@"
