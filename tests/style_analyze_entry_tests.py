@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 FILES = REPO / "assets/project-bootstrap/files"
@@ -177,6 +178,11 @@ class StyleAnalyzeEntryTests(unittest.TestCase):
 
 
 class LegacyAnalyzerUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(sys, 'path', [str(REPO / 'assets/project-bootstrap'), *sys.path])
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_legacy_hook_skips_preview_configs_and_deferred_callers(self):
         spec = importlib.util.spec_from_file_location('style_sync', REPO / 'assets/project-bootstrap/sync.py')
         sync = importlib.util.module_from_spec(spec); spec.loader.exec_module(sync)
@@ -208,21 +214,27 @@ class LegacyAnalyzerUpgradeTests(unittest.TestCase):
                 runner.write_text('#!/bin/sh\nexit 0\n')
                 sync.install_analyzer_for_legacy_bootstrap(project, package, files, args)
 
-    def test_old_in_memory_bootstrap_installs_analyzer_in_one_update(self):
+    def test_old_update_entry_migrates_ci_and_installs_analyzer_in_one_update(self):
         with tempfile.TemporaryDirectory(prefix="legacy-analyzer-update-") as directory:
             root = Path(directory); project = root / "project"; project.mkdir()
             shared = root / "shared"; package = shared / "assets/project-bootstrap"
-            shutil.copytree(FILES, package / "files")
-            shutil.copyfile(REPO / "assets/project-bootstrap/sync.py", package / "sync.py")
+            shutil.copytree(FILES.parent, package, ignore=shutil.ignore_patterns("__pycache__"))
             manifest = json.loads((REPO / "assets/project-bootstrap/manifest.json").read_text())
             manifest["config_sources"] = []; manifest["profiles"] = {}
             (package / "manifest.json").write_text(json.dumps(manifest))
             old = project / ".infra/bootstrap.sh"; old.parent.mkdir(parents=True)
+            updater = project / "update-infra.sh"
+            shutil.copyfile(FILES / "update-infra.sh", updater)
+            ci = project / ".infra/ci/ci.toml"
+            ci.parent.mkdir()
+            ci.write_text('tasks = ["clippy", "project-hook"]\n[local]\nhook = ".infra/bin/project-ci-check.sh"\n')
             old.write_text("""#!/usr/bin/env bash
 set -euo pipefail
+shift
 python3 "$RS_INFRA_SHARED_ROOT/assets/project-bootstrap/sync.py" --project-root "$RS_INFRA_PROJECT_ROOT" --package-root "$RS_INFRA_SHARED_ROOT/assets/project-bootstrap" "$@"
 "$RS_INFRA_TOOLS_BIN" prewarm --project "$RS_INFRA_PROJECT_ROOT"
 """)
+            old.chmod(0o755)
             manager = root / "manager"
             manager.write_text("""#!/usr/bin/env python3
 import os,pathlib,sys
@@ -233,8 +245,10 @@ if '--install-style-analyzer' in args:
 """); manager.chmod(0o755)
             env = dict(os.environ, RS_INFRA_PROJECT_ROOT=str(project), RS_INFRA_SHARED_ROOT=str(shared),
                 RS_INFRA_TOOLS_BIN=str(manager), RS_INFRA_SOURCE_REVISION="a" * 40, CALL_LOG=str(root / 'calls'))
-            result = subprocess.run(['bash', str(old)], env=env, capture_output=True, text=True)
+            result = subprocess.run(['bash', str(updater)], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('migration 0001-retire-project-hook', result.stdout)
+            self.assertEqual(ci.read_text(), 'tasks = ["clippy"]\n[local]\n')
             self.assertTrue((project / '.infra/bin/style-analyze.sh').is_file())
             self.assertTrue((project / '.infra/style/bin/rs-infra-style').is_file())
             self.assertIn('--install-style-analyzer', (root / 'calls').read_text())

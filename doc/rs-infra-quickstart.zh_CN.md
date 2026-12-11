@@ -79,7 +79,6 @@ jobs:
 | `.infra/bin/dependency-update.sh --check` | 检查直接依赖声明和解析版本是否符合组织基线。去掉 `--check` 会先同步直接依赖声明，再检查。 |
 | `.infra/bin/cargo-update.sh` | 对项目及适用的嵌套 Cargo 项目运行 `cargo update`，更新 Cargo 解析出来的锁定版本。 |
 | `.infra/bin/prepare-local-path-dependencies.sh` | 从 Cargo 清单准备缺少的源码路径依赖。日常运行对齐、CI 检查或覆盖率时会先调用准备逻辑。 |
-| `.infra/bin/project-ci-check.sh` | 转调项目可执行的 `.infra/project-ci-check.local.sh`，适合放项目专用检查。 |
 | `.infra/bin/infra-tool.sh` | 直接调用某个基础设施工具，例如 `./.infra/bin/infra-tool.sh rs-infra-platform --project . check`。 |
 | `.infra/bin/bootstrap-update.sh` | 已初始化项目的底层更新入口。日常用根目录的 `./update-infra.sh`。 |
 

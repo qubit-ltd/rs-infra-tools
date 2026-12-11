@@ -16,6 +16,9 @@ import sys
 import tempfile
 import time
 
+import bootstrap_migrations as migrations
+from bootstrap_transaction import File, JOURNAL, Plan, project_lock, recover
+
 
 SNAPSHOT = Path(".infra/bootstrap-source.json")
 TEMP_MARKER = ".rs-infra-bootstrap-temp"
@@ -35,15 +38,18 @@ def executable_mode_matches(actual: bool, expected: bool, *, windows: bool | Non
 
 def safe_path(root: Path, value: str) -> Path:
     rel = PurePosixPath(value)
-    if rel.is_absolute() or not rel.parts or ".." in rel.parts or "\\" in value:
+    if rel.is_absolute() or not rel.parts or ".." in rel.parts or "\\" in value or ":" in value or rel.as_posix() != value:
         raise ValueError(f"unsafe repository path: {value!r}")
     path = root.joinpath(*rel.parts)
     resolved_root = root.resolve()
     resolved_parent = path.parent.resolve()
     if resolved_parent != resolved_root and resolved_root not in resolved_parent.parents:
         raise ValueError(f"path escapes project root: {value!r}")
-    if path.is_symlink():
-        raise ValueError(f"refusing symlink target: {value!r}")
+    cursor = root
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError(f"refusing symlink target: {value!r}")
     return path
 
 
@@ -112,6 +118,7 @@ def load_manifest(package: Path) -> dict:
         raise ValueError("deprecated_profiles must be an array of unique profile names")
     if set(deprecated_profiles) & set(manifest.get("profiles", {})):
         raise ValueError("a profile cannot be both active and deprecated")
+    migrations.migration_sources(package, manifest, safe_path)
     return manifest
 
 
@@ -253,6 +260,8 @@ def package_state(package: Path, manifest: dict) -> str:
         executable = entry["executable"]
         canonical_data = data.replace(b"\r\n", b"\n")
         hasher.update(entry["target"].encode() + b"\0" + canonical_data + (b"\1" if executable else b"\0"))
+    for source in migrations.migration_sources(package, manifest, safe_path):
+        hasher.update(source.name.encode() + b"\0" + source.read_bytes().replace(b"\r\n", b"\n"))
     return hasher.hexdigest()
 
 
@@ -384,164 +393,167 @@ def main() -> int:
     project = args.project_root.resolve()
     package = args.package_root.resolve()
     try:
-        try:
-            if args.check:
-                _, drift = project_state(project)
-                if drift:
-                    print("locally modified or missing: " + ", ".join(drift))
-                    return 1
-                print("installed shared config snapshot matches")
-                return 0
-            manifest = load_manifest(package)
-            if args.configs_only:
-                profiles, bootstrap_config_update, removed_profiles = [], None, []
-            else:
-                profiles, bootstrap_config_update, removed_profiles = bootstrap_update_config(manifest, project)
-                if removed_profiles:
-                    print("deprecated bootstrap profiles will be removed: " + ", ".join(removed_profiles))
-            entries = [] if args.configs_only else selected_entries(manifest, project, profiles)
-            package_digest = package_state(package, manifest)
-            with tempfile.TemporaryDirectory(prefix="rs-infra-config-") as checkout_directory:
-                external, config_versions = config_entries(manifest, Path(checkout_directory), package)
-                planned_sources = [(entry, safe_path(package, entry["source"])) for entry in entries] + external
-                package_files = {entry["target"]: {"sha256": digest(source.read_bytes()), "executable": entry["executable"]} for entry, source in planned_sources}
-                old_snapshot, drift = project_state(project)
-                if args.status:
-                    current = old_snapshot.get("package_sha256")
-                    removed_files = retired_config_paths(project, manifest, old_snapshot, set(package_files))
-                    if current == package_digest and old_snapshot.get("config_sources", {}) == config_versions and not drift and bootstrap_config_update is None and not removed_files:
-                        print("bootstrap snapshot matches upstream package and shared config")
-                        return 0
-                    print(f"bootstrap package differs: installed={current or 'missing'} upstream={package_digest}")
-                    if old_snapshot.get("config_sources", {}) != config_versions:
-                        print("shared config contents differ")
-                    if drift:
-                        print("locally modified or missing: " + ", ".join(drift))
-                    if bootstrap_config_update is not None:
-                        print("deprecated bootstrap profiles need cleanup")
-                    if removed_files:
-                        print("obsolete files need cleanup: " + ", ".join(str(path.relative_to(project)) for path in removed_files))
-                    return 1
-
-                locally_modified = []
-                for entry, source in planned_sources:
-                    target = safe_path(project, entry["target"])
-                    if not target.is_file():
-                        continue
-                    same_content = digest(target.read_bytes()) == digest(source.read_bytes())
-                    mode = bool(target.stat().st_mode & stat.S_IXUSR)
-                    same_mode = executable_mode_matches(mode, entry["executable"])
-                    if not same_content or not same_mode:
-                        locally_modified.append(entry["target"])
-                if locally_modified:
-                    print(
-                        "warning: overwriting local changes to remote-managed files: "
-                        + ", ".join(locally_modified),
-                        file=sys.stderr,
-                    )
-
-                if args.configs_only:
-                    package_targets = {entry["target"] for entry in manifest["files"]}
-                    for profile_entries in manifest.get("profiles", {}).values():
-                        package_targets.update(entry["target"] for entry in profile_entries)
-                    config_prefixes = tuple(
-                        f".infra/{source['directory']}/" for source in manifest.get("config_sources", [])
-                    )
-                    retired_targets = set(manifest.get("retired_targets", []))
-                    retired_targets.update(manifest.get("removed_targets", []))
-                    retained = {
-                        target: record for target, record in old_snapshot.get("files", {}).items()
-                        if target not in retired_targets
-                        and not target.startswith(".infra/dependency/policy/baselines/")
-                        and (target in package_targets or not target.startswith(config_prefixes))
-                    }
-                    retained.update(package_files)
-                    package_files = retained
-
-                current_targets = set(package_files)
-                obsolete = obsolete_baselines(project, old_snapshot, current_targets)
-                obsolete.extend(retired_config_paths(project, manifest, old_snapshot, current_targets))
-                planned: list[tuple[dict, Path, bytes]] = []
-                for entry, source in planned_sources:
-                    target = safe_path(project, entry["target"])
-                    if target.exists() and not target.is_file():
-                        raise ValueError(f"target is not a regular file: {entry['target']}")
-                    data = source.read_bytes()
-                    if target.is_file():
-                        current_mode = bool(target.stat().st_mode & stat.S_IXUSR)
-                        same_content = digest(target.read_bytes()) == digest(data)
-                        same_mode = executable_mode_matches(current_mode, entry["executable"])
-                        if same_content and same_mode:
-                            continue
-                    planned.append((entry, target, data))
-
-                source_revision = revision(package)
-                installed_revision = old_snapshot.get("source_revision", "unknown") if args.configs_only else source_revision
-                installed_digest = old_snapshot.get("package_sha256") if args.configs_only else package_digest
-                snapshot = {"schema": 1, "source_repository": "https://github.com/qubit-ltd/rs-infra-tools.git", "source_revision": installed_revision, "package_sha256": installed_digest, "config_sources": config_versions, "files": package_files}
-                snapshot_data = json.dumps(snapshot, indent=2, sort_keys=True) + "\n"
-                snap_path = safe_path(project, SNAPSHOT.as_posix())
-                if snap_path.exists() and not snap_path.is_file():
-                    raise ValueError(f"target is not a regular file: {SNAPSHOT.as_posix()}")
-                snapshot_changed = (
-                    not snap_path.is_file()
-                    or digest(snap_path.read_bytes()) != digest(snapshot_data.encode())
-                    or bool(snap_path.stat().st_mode & stat.S_IXUSR)
-                )
-                changed_targets = [entry["target"] for entry, _, _ in planned]
-                if bootstrap_config_update is not None:
-                    changed_targets.append(".infra/bootstrap-update.toml")
-                if snapshot_changed:
-                    changed_targets.append(SNAPSHOT.as_posix())
-                if not changed_targets and not obsolete:
-                    print("bootstrap files are already up to date")
-                    install_analyzer_for_legacy_bootstrap(project, package, package_files, args)
-                    return 0
-
-                print(f"rs-infra-tools {source_revision} will update {len(changed_targets)} paths:")
-                for target in changed_targets:
-                    print(f"  {target}")
-                for path in obsolete:
-                    print(f"  remove {path.relative_to(project)}")
-                if args.dry_run:
-                    return 0
-                for entry, target, data in planned:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    fd, temp_name = tempfile.mkstemp(prefix=".infra-update-", dir=target.parent)
-                    try:
-                        with os.fdopen(fd, "wb") as stream:
-                            stream.write(data)
-                        target_mode = 0o755 if entry["executable"] else 0o644
-                        os.chmod(temp_name, target_mode)
-                        os.replace(temp_name, target)
-                    finally:
-                        if os.path.exists(temp_name):
-                            os.unlink(temp_name)
-                for path in obsolete:
-                    path.unlink()
-                if bootstrap_config_update is not None:
-                    config_path = safe_path(project, ".infra/bootstrap-update.toml")
-                    fd, temp_name = tempfile.mkstemp(prefix=".infra-update-", dir=config_path.parent)
-                    try:
-                        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-                            stream.write(bootstrap_config_update)
-                        os.chmod(temp_name, stat.S_IMODE(config_path.stat().st_mode))
-                        os.replace(temp_name, config_path)
-                    finally:
-                        if os.path.exists(temp_name):
-                            os.unlink(temp_name)
-                if snapshot_changed:
-                    snap_path.parent.mkdir(parents=True, exist_ok=True)
-                    snap_path.write_text(snapshot_data, encoding="utf-8")
-                    os.chmod(snap_path, 0o644)
-                print("bootstrap files updated")
-                install_analyzer_for_legacy_bootstrap(project, package, package_files, args)
-                return 0
-        except (OSError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
-            print(f"error: {error}", file=sys.stderr)
-            return 2
+        with project_lock(project):
+            return sync_project(project, package, args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     finally:
         cleanup_downloaded_package()
+
+
+def sync_project(project: Path, package: Path, args) -> int:
+    if safe_path(project, JOURNAL).exists():
+        if args.check or args.status or args.dry_run or args.configs_only:
+            raise ValueError("an infrastructure update was interrupted; run ./update-infra.sh to resume")
+        recover(project, safe_path)
+        print("Resumed interrupted bootstrap update")
+    if args.check:
+        _, drift = project_state(project)
+        if drift:
+            print("locally modified or missing: " + ", ".join(drift))
+            return 1
+        print("installed shared config snapshot matches")
+        return 0
+
+    manifest = load_manifest(package)
+    fresh_install = not safe_path(project, ".infra").exists()
+    plan = Plan(project, safe_path)
+    plan.read(SNAPSHOT.as_posix())
+    old_snapshot, drift = project_state(project)
+    if args.configs_only:
+        profiles, bootstrap_config_update = [], None
+    else:
+        plan.read(".infra/bootstrap-update.toml")
+        profiles, bootstrap_config_update, removed_profiles = bootstrap_update_config(manifest, project)
+        if removed_profiles:
+            print("deprecated bootstrap profiles will be removed: " + ", ".join(removed_profiles))
+    entries = [] if args.configs_only else selected_entries(manifest, project, profiles)
+    sources = migrations.migration_sources(package, manifest, safe_path)
+    package_digest = package_state(package, manifest)
+    source_revision = revision(package)
+    with tempfile.TemporaryDirectory(prefix="rs-infra-config-") as checkout_directory:
+        external, config_versions = config_entries(manifest, Path(checkout_directory), package)
+        planned_sources = [(entry, safe_path(package, entry["source"])) for entry in entries] + external
+        managed = {entry["target"]: source.read_bytes() for entry, source in planned_sources}
+        package_files = {
+            entry["target"]: {"sha256": digest(managed[entry["target"]]), "executable": entry["executable"]}
+            for entry, _ in planned_sources
+        }
+        if args.configs_only:
+            package_files = retain_managed_files(manifest, old_snapshot, package_files)
+
+        pending = migrations.plan_migrations(
+            plan, sources, old_snapshot, {} if args.configs_only else managed, digest,
+            args.configs_only, fresh_install,
+        )
+        if args.configs_only and pending and ".infra/ci/ci.toml" in managed:
+            raise ValueError("run ./update-infra.sh to migrate project CI before refreshing shared config")
+        migration_changes = plan.changes.copy()
+        current_targets = set(package_files)
+        obsolete_targets = [
+            target for target in old_snapshot.get("files", {})
+            if target.startswith(".infra/dependency/policy/baselines/") and target not in current_targets
+        ]
+        obsolete_targets.extend(
+            target for key in ("retired_targets", "removed_targets")
+            for target in manifest.get(key, []) if target not in current_targets
+        )
+        for target in obsolete_targets:
+            plan.read(target)
+        obsolete = obsolete_baselines(project, old_snapshot, current_targets)
+        obsolete.extend(retired_config_paths(project, manifest, old_snapshot, current_targets))
+
+        if args.status:
+            current = old_snapshot.get("package_sha256")
+            if (
+                current == package_digest and old_snapshot.get("config_sources", {}) == config_versions
+                and not drift and bootstrap_config_update is None and not obsolete and not pending
+            ):
+                print("bootstrap snapshot matches upstream package and shared config")
+                return 0
+            print(f"bootstrap package differs: installed={current or 'missing'} upstream={package_digest}")
+            if old_snapshot.get("config_sources", {}) != config_versions:
+                print("shared config contents differ")
+            if drift:
+                print("locally modified or missing: " + ", ".join(drift))
+            if bootstrap_config_update is not None:
+                print("deprecated bootstrap profiles need cleanup")
+            if obsolete:
+                print("obsolete files need cleanup: " + ", ".join(str(path.relative_to(project)) for path in obsolete))
+            migrations.describe(plan, pending, preview=False)
+            return 1
+
+        locally_modified = []
+        for entry, _ in planned_sources:
+            target = entry["target"]
+            old = plan.read(target)
+            data = managed[target]
+            if old is not None:
+                if (
+                    digest(old.data) == digest(data)
+                    and executable_mode_matches(bool(old.mode & stat.S_IXUSR), entry["executable"])
+                ):
+                    continue
+                locally_modified.append(target)
+            plan.write(target, File(data, 0o755 if entry["executable"] else 0o644))
+        if locally_modified:
+            print(
+                "warning: overwriting local changes to remote-managed files: " + ", ".join(locally_modified),
+                file=sys.stderr,
+            )
+        for path in obsolete:
+            target = path.relative_to(project).as_posix()
+            if target in migration_changes and migration_changes[target] is not None:
+                raise ValueError(f"{target} is both migrated and retired by the manifest")
+            plan.write(target, None)
+        if bootstrap_config_update is not None:
+            target = ".infra/bootstrap-update.toml"
+            config = plan.read(target)
+            plan.write(target, File(bootstrap_config_update.encode("utf-8"), config.mode))
+
+        installed_revision = old_snapshot.get("source_revision", "unknown") if args.configs_only else source_revision
+        installed_digest = old_snapshot.get("package_sha256") if args.configs_only else package_digest
+        snapshot = {
+            "schema": 1, "source_repository": "https://github.com/qubit-ltd/rs-infra-tools.git",
+            "source_revision": installed_revision, "package_sha256": installed_digest,
+            "config_sources": config_versions, "files": package_files,
+        }
+        snapshot_data = (json.dumps(snapshot, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        old = plan.read(SNAPSHOT.as_posix())
+        if old is None or digest(old.data) != digest(snapshot_data) or old.mode & stat.S_IXUSR:
+            plan.write(SNAPSHOT.as_posix(), File(snapshot_data, 0o644))
+        if not args.configs_only:
+            migrations.checkpoint(plan, sources)
+
+        if not plan.changes:
+            print("bootstrap files are already up to date")
+        else:
+            print(f"rs-infra-tools {source_revision} will update {len(plan.changes)} paths:")
+            for target, file in plan.changes.items():
+                print(f"  {'remove ' if file is None else ''}{target}")
+            migrations.describe(plan, pending, preview=args.dry_run, changes=migration_changes)
+            if args.dry_run:
+                return 0
+            plan.apply()
+            print("bootstrap files updated")
+        install_analyzer_for_legacy_bootstrap(project, package, package_files, args)
+        return 0
+
+
+def retain_managed_files(manifest: dict, snapshot: dict, config_files: dict) -> dict:
+    package_targets = {entry["target"] for entry in manifest["files"]}
+    for profile_entries in manifest.get("profiles", {}).values():
+        package_targets.update(entry["target"] for entry in profile_entries)
+    config_prefixes = tuple(f".infra/{source['directory']}/" for source in manifest.get("config_sources", []))
+    retired = set(manifest.get("retired_targets", [])) | set(manifest.get("removed_targets", []))
+    retained = {
+        target: record for target, record in snapshot.get("files", {}).items()
+        if target not in retired
+        and not target.startswith(".infra/dependency/policy/baselines/")
+        and (target in package_targets or not target.startswith(config_prefixes))
+    }
+    return retained | config_files
 
 
 if __name__ == "__main__":

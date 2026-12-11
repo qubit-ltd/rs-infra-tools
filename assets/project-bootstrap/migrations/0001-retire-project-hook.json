@@ -1,0 +1,5 @@
+{
+  "operations": [
+    {"kind": "retire-project-hook", "path": ".infra/ci/ci.toml"}
+  ]
+}

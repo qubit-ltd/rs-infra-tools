@@ -15,6 +15,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 PACKAGE = REPO / "assets/project-bootstrap"
+sys.path.insert(0, str(PACKAGE))
 SPEC = importlib.util.spec_from_file_location("project_bootstrap_sync", PACKAGE / "sync.py")
 sync = importlib.util.module_from_spec(SPEC)
 assert SPEC and SPEC.loader
@@ -131,6 +132,128 @@ class ProjectBootstrapSyncTests(unittest.TestCase):
         self.assertFalse(table.exists())
         self.assertNotIn("local-path-dependencies-default", selection.read_text())
         self.assertEqual(self.run_sync().returncode, 0)
+
+    def enable_migrations(self) -> None:
+        path = self.package / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["migrations"] = sync.load_manifest(PACKAGE)["migrations"]
+        for source in manifest["migrations"]:
+            (self.package / source).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(PACKAGE / source, self.package / source)
+        path.write_text(json.dumps(manifest))
+
+    def legacy_ci(self) -> Path:
+        ci = self.project / ".infra/ci/ci.toml"
+        ci.parent.mkdir(parents=True)
+        ci.write_text(
+            'tasks = [\n  "miri", # keep\n  \'project-hook\',\n  "fuzz",\n]\n'
+            '[local]\nhook = ".infra/bin/project-ci-check.sh"\nfuzz_mode = "smoke"\n'
+        )
+        return ci
+
+    def test_migrates_legacy_ci_without_replacing_project_settings(self) -> None:
+        ci = self.legacy_ci()
+        original = ci.read_bytes()
+        self.enable_migrations()
+        status = self.run_sync("--status")
+        self.assertEqual(status.returncode, 1, status.stderr)
+        self.assertIn("0001-retire-project-hook", status.stdout)
+        preview = self.run_sync("--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("0001-retire-project-hook", preview.stdout)
+        self.assertIn("-  'project-hook',", preview.stdout)
+        self.assertEqual(ci.read_bytes(), original)
+        self.assertEqual(self.run_sync().returncode, 0)
+        self.assertEqual(ci.read_text(), (
+            'tasks = [\n  "miri", # keep\n  "fuzz",\n]\n'
+            '[local]\nfuzz_mode = "smoke"\n'
+        ))
+        self.assertIn("already up to date", self.run_sync().stdout)
+
+    def test_legacy_custom_hook_blocks_update_and_config_refresh(self) -> None:
+        ci = self.legacy_ci()
+        original = ci.read_bytes()
+        self.enable_migrations()
+        hook = self.project / ".infra/project-ci-check.local.sh"
+        hook.write_text("exit 42\n")
+        for args in ((), ("--configs-only",)):
+            result = self.run_sync(*args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(".infra/project-ci-check.local.sh", result.stderr)
+            self.assertEqual(ci.read_bytes(), original)
+            self.assertFalse((self.project / ".infra/tool.sh").exists())
+
+    def test_cross_version_migrations_apply_in_order_and_record_the_checkpoint(self) -> None:
+        ci = self.legacy_ci()
+        self.enable_migrations()
+        manifest_path = self.package / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["migrations"] += [
+            "migrations/0002-create-default.json",
+            "migrations/0003-edit-default.json",
+        ]
+        for name, operations in zip(manifest["migrations"][1:], (
+            [{"kind": "create-file", "path": ".infra/feature.toml", "content": 'options = ["old", "keep"]\n'}],
+            [{"kind": "toml-remove-array-value", "path": ".infra/feature.toml", "key": ["options"], "value": "old"}],
+        )):
+            (self.package / name).write_text(json.dumps({"operations": operations}))
+        manifest_path.write_text(json.dumps(manifest))
+
+        updated = self.run_sync()
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        self.assertNotIn("project-hook", ci.read_text())
+        self.assertEqual((self.project / ".infra/feature.toml").read_text(), 'options = ["keep"]\n')
+        checkpoint = json.loads((self.project / ".infra/bootstrap-migrations.json").read_text())
+        self.assertEqual(checkpoint["applied"], [Path(name).stem for name in manifest["migrations"]])
+        self.assertIn("already up to date", self.run_sync().stdout)
+
+    def test_fresh_install_skips_historical_edits(self) -> None:
+        self.enable_migrations()
+        path = self.package / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["migrations"].append("migrations/0002-create-file.json")
+        path.write_text(json.dumps(manifest))
+        (self.package / manifest["migrations"][-1]).write_text(json.dumps({"operations": [
+            {"kind": "create-file", "path": ".infra/only-legacy.txt", "content": "old"}
+        ]}))
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.project / ".infra/only-legacy.txt").exists())
+        self.assertIn("0002-create-file", (self.project / ".infra/bootstrap-migrations.json").read_text())
+        self.assertIn("already up to date", self.run_sync().stdout)
+
+    def test_interrupted_migration_resumes_without_overwriting_a_concurrent_edit(self) -> None:
+        ci = self.legacy_ci()
+        self.enable_migrations()
+        original_replace = sync.os.replace
+        argv = [str(PACKAGE / "sync.py"), "--project-root", str(self.project), "--package-root", str(self.package)]
+
+        def interrupted(source, target) -> None:
+            if Path(target).name == "tool.sh":
+                raise OSError("simulated interruption after migrating CI")
+            original_replace(source, target)
+
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sync.os, "replace", side_effect=interrupted):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(sync.main(), 2)
+        committed_ci = ci.read_bytes()
+        self.assertNotIn(b"project-hook", committed_ci)
+        record = self.project / ".infra/bootstrap-transaction.json"
+        self.assertTrue(record.exists())
+        self.assertFalse((self.project / ".infra/bootstrap-migrations.json").exists())
+        self.assertIn("interrupted", self.run_sync("--check").stderr)
+        ci.write_bytes(committed_ci + b"# user edit\n")
+        conflict = self.run_sync()
+        self.assertEqual(conflict.returncode, 2, conflict.stderr)
+        self.assertIn("ci.toml changed", conflict.stderr)
+        self.assertTrue(ci.read_bytes().endswith(b"# user edit\n"))
+        self.assertTrue(record.exists())
+        ci.write_bytes(committed_ci)
+        resumed = self.run_sync()
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertIn("Resumed interrupted", resumed.stdout)
+        self.assertFalse(record.exists())
+        self.assertIn("already up to date", self.run_sync().stdout)
 
     def test_default_update_is_noninteractive(self) -> None:
         result = self.run_sync()

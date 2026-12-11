@@ -23,7 +23,9 @@ cargo install --git https://github.com/qubit-ltd/rs-infra-tools.git --tag v0.1.0
 ./update-infra.sh
 ```
 
-首次运行需要 Git、Python 3.10 或更高版本、Rust 1.94 或更高版本以及 Cargo。Git 和 Python 会获取 manager 的 `main` 并初始化 `.infra`；随后 Rust/Cargo 从源码构建 manager，并预热已登记工具。之后的默认更新会刷新受管理文件和已登记配置源的 `main` 内容，再预热 manager 和所有已登记工具仓库的最新 `main` 版本。若 `.infra` 已存在，根目录入口会交给其中的 bootstrap 执行这套更新流程。`--dry-run` 只列计划，`--status` 比较本地文件与上游内容；这两种模式都不会预热已登记工具。`--check` 仅检查本地快照且不联网。若同步成功但预热失败，快照已经安装，更新命令保留预热命令的非零退出码；运行 `./update-infra.sh --check` 检查快照，再根据输出补跑预热或重新执行更新。为兼容旧调用仍接受 `--yes`。执行更新时，manifest 中受管理文件的本地修改会被远端版本覆盖；manifest 之外的项目自有文件保持不变。`rs-infra-tools` 仓库自身也会按完整 manifest 更新。CI 应在运行基础设施命令前执行 `--check`。
+首次运行需要 Git、Python 3.10 或更高版本、Rust 1.94 或更高版本以及 Cargo。Git 和 Python 会获取 manager 的 `main` 并初始化 `.infra`；随后 Rust/Cargo 从源码构建 manager，并预热已登记工具。之后的默认更新会刷新受管理文件和已登记配置源的 `main` 内容，再预热 manager 和所有已登记工具仓库的最新 `main` 版本。若 `.infra` 已存在，根目录入口会交给其中的 bootstrap 执行这套更新流程。`--dry-run` 只列计划，`--status` 比较本地文件与上游内容；这两种模式都不会预热已登记工具。`--check` 仅检查本地快照且不联网。若同步成功但预热失败，快照已经安装，更新命令保留预热命令的非零退出码；运行 `./update-infra.sh --check` 检查快照，再根据输出补跑预热或重新执行更新。为兼容旧调用仍接受 `--yes`。执行更新时，manifest 中受管理文件的本地修改会被远端版本覆盖；项目自有配置只在适用的迁移规则下做局部修改。`rs-infra-tools` 仓库自身也会按完整 manifest 更新。CI 应在运行基础设施命令前执行 `--check`。
+
+更新前可以用 `--dry-run` 查看待执行的配置迁移和差异。更新后将 `.infra/bootstrap-migrations.json` 随配置改动一起提交。如果更新器发现仍在用的自定义 hook，请先迁移其中的检查，再移除旧设置。恢复步骤和规则格式见[项目配置迁移](assets/project-bootstrap/migrations/README.md)。
 
 默认共享缓存位于 `${XDG_CACHE_HOME:-~/.cache}/qubit/rs-infra`。设置 `RS_INFRA_CACHE_DIR` 可以更换缓存根目录。源码和编译结果按 Git 提交、主机目标及 Rust 编译器版本区分。网络操作默认最多重试 4 次，等待时间按 2、4、8 秒递增；可以用 `RS_INFRA_NETWORK_MAX_ATTEMPTS` 和 `RS_INFRA_NETWORK_RETRY_DELAY_SECONDS` 调整策略。
 

@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "migrations": ["migrations/0001-retire-project-hook.json"],
   "config_sources": [
     {
       "name": "rs-infra-tools",
