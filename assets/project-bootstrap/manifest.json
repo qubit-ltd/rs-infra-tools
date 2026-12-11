@@ -126,6 +126,11 @@
       "source": "files/.infra/style/.gitignore",
       "target": ".infra/style/.gitignore",
       "executable": false
+    },
+    {
+      "source": "files/.infra/bin/rust-toolchain.sh",
+      "target": ".infra/bin/rust-toolchain.sh",
+      "executable": true
     }
   ],
   "profiles": {
