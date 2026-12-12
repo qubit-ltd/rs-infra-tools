@@ -119,6 +119,7 @@ cat > "$target_dir/release/$binary" <<'TOOL'
 #!/bin/sh
 printf '%s\n' "$*" > "$FIXTURE_TOOL_LOG"
 printf '%s\n' "$PATH" > "$FIXTURE_TOOL_PATH"
+if [ -n "${FIXTURE_TOOLCHAIN_LOG:-}" ]; then printf '%s\n' "$RUSTUP_TOOLCHAIN" > "$FIXTURE_TOOLCHAIN_LOG"; fi
 exit "${FIXTURE_TOOL_EXIT:-0}"
 TOOL
 fi
@@ -234,6 +235,56 @@ fn test_prewarm_builds_each_tool_using_fake_git_and_cargo() {
             .join(tool);
         assert!(executable.is_file(), "missing cached executable for {tool}");
     }
+}
+
+#[test]
+fn test_latest_builds_with_the_pinned_manager_toolchain_and_preserves_the_project_override() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let manager = fixture.manager();
+    fs::write(
+        manager.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.100.1\"\n",
+    )
+    .unwrap();
+    let fake_bin = root.join("fake-bin");
+    write_executable(
+        &fake_bin.join("rustup"),
+        "#!/bin/sh\n[ \"$*\" = 'show active-toolchain' ] && [ -f rust-toolchain.toml ] && [ -z \"${RUSTUP_TOOLCHAIN+x}\" ] || exit 2\necho '1.100.1-fixture (overridden by manager)'\n",
+    );
+    write_executable(
+        &fake_bin.join("rustc"),
+        "#!/bin/sh\n[ \"$RUSTUP_TOOLCHAIN\" = '1.100.1-fixture' ] || exit 2\nif [ \"$1\" = -vV ]; then echo 'host: fixture-host'; else echo 'rustc 1.100.1 (fixture)'; fi\n",
+    );
+    fs::rename(fake_bin.join("cargo"), fake_bin.join("cargo-impl")).unwrap();
+    write_executable(
+        &fake_bin.join("cargo"),
+        "#!/bin/sh\n[ \"$RUSTUP_TOOLCHAIN\" = '1.100.1-fixture' ] && [ -z \"${RUSTC+x}${CARGO_BUILD_RUSTC+x}\" ] || exit 2\nexec cargo-impl \"$@\"\n",
+    );
+    let project = root.join("project");
+    let toolchain_log = root.join("project-toolchain.log");
+    let output = fixture
+        .command(&["latest", "--project"])
+        .arg(&project)
+        .args(["--tool", "rs-infra-platform", "--", "check"])
+        .env("RS_INFRA_SHARED_ROOT", &manager)
+        .env("RUSTUP_TOOLCHAIN", "project-override")
+        .env("RUSTC", "project-rustc")
+        .env("CARGO_BUILD_RUSTC", "project-cargo-rustc")
+        .env("FIXTURE_TOOLCHAIN_LOG", &toolchain_log)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let cache = root
+        .join("cache/rs-infra/tools/rs-infra-platform")
+        .join(&fixture.revision)
+        .join("fixture-host/rustc-1.100.1-(fixture)/bin/rs-infra-platform");
+    assert!(
+        cache.is_file(),
+        "missing manager-toolchain cache entry: {}",
+        cache.display()
+    );
+    assert_eq!(fs::read_to_string(toolchain_log).unwrap(), "project-override\n");
 }
 
 #[test]
@@ -460,7 +511,7 @@ fn test_latest_ci_prepares_sccache_with_fake_curl_failure_without_network() {
 
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let curl_log = fs::read_to_string(fixture.root.path().join("curl.log")).unwrap();
-    assert!(curl_log.contains("https://github.com/mozilla/sccache/releases/download/v0.20.1/"));
+    assert!(curl_log.contains("https://github.com/mozilla/sccache/releases/download/v0.21.0/"));
     assert!(curl_log.contains("--proto =https"));
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("tool.log")).unwrap(),

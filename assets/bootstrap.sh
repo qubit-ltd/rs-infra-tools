@@ -48,7 +48,6 @@ else
         echo "error: unable to resolve rs-infra-tools main revision" >&2; exit 1;
     }
     shared_root="$cache_root/sources/rs-infra-tools/$manager_revision"
-    manager_bin="$cache_root/tools/rs-infra-tools/$manager_revision/$(rustc -vV | awk '/^host:/ { print $2 }')/$(rustc --version | tr ' /' '__')/bin/rs-infra-tools"
     lock="$cache_root/locks/manager-$manager_revision.lock"
     lock_timeout_seconds=${RS_INFRA_BOOTSTRAP_LOCK_TIMEOUT_SECONDS-600}
     [[ "$lock_timeout_seconds" =~ ^[0-9]+$ ]] || {
@@ -116,11 +115,19 @@ else
     [[ "$(git -C "$shared_root" rev-parse HEAD)" == "$manager_revision" ]] || {
         echo "error: cached rs-infra-tools checkout does not match $manager_revision" >&2; exit 1;
     }
+    manager_toolchain_env=()
+    if [[ -f "$shared_root/rust-toolchain.toml" ]]; then
+        manager_toolchain=$(cd "$shared_root" && env -u RUSTUP_TOOLCHAIN rustup show active-toolchain)
+        manager_toolchain_env+=(-u RUSTC -u CARGO_BUILD_RUSTC "RUSTUP_TOOLCHAIN=${manager_toolchain%% *}")
+    fi
+    manager_host=$(env "${manager_toolchain_env[@]}" rustc -vV | awk '/^host:/ { print $2 }')
+    manager_version=$(env "${manager_toolchain_env[@]}" rustc --version | tr ' /' '__')
+    manager_bin="$cache_root/tools/rs-infra-tools/$manager_revision/$manager_host/$manager_version/bin/rs-infra-tools"
     if [[ ! -x "$manager_bin" ]]; then
         mkdir -p "$(dirname "$manager_bin")"
-        manager_target_dir=${CARGO_TARGET_DIR:-"$cache_root/build/manager/$manager_revision/$(rustc -vV | awk '/^host:/ { print $2 }')/$(rustc --version | tr ' /' '__')"}
-        infra_retry "fetch rs-infra-tools dependencies" env CARGO_TARGET_DIR="$manager_target_dir" cargo fetch --locked --manifest-path "$shared_root/Cargo.toml"
-        env CARGO_TARGET_DIR="$manager_target_dir" cargo build --release --locked --offline --manifest-path "$shared_root/Cargo.toml" \
+        manager_target_dir=${CARGO_TARGET_DIR:-"$cache_root/build/manager/$manager_revision/$manager_host/$manager_version"}
+        infra_retry "fetch rs-infra-tools dependencies" env "${manager_toolchain_env[@]}" CARGO_TARGET_DIR="$manager_target_dir" cargo fetch --locked --manifest-path "$shared_root/Cargo.toml"
+        env "${manager_toolchain_env[@]}" CARGO_TARGET_DIR="$manager_target_dir" cargo build --release --locked --offline --manifest-path "$shared_root/Cargo.toml" \
             --package qubit-infra-tools --bin rs-infra-tools
         mkdir -p "$(dirname "$manager_bin")"
         cp "$manager_target_dir/release/rs-infra-tools" "$manager_bin.tmp"

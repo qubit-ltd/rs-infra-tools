@@ -23,7 +23,7 @@ use super::executable_file_name;
 use crate::cache::digest;
 use crate::cache::make_executable;
 
-const VERSION: &str = "v0.20.1";
+const VERSION: &str = "v0.21.0";
 
 /// Returns a managed binary directory when a supported host needs sccache.
 ///
@@ -74,27 +74,27 @@ fn release(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
     Some(match (os, arch) {
         ("linux", "x86_64") => (
             "x86_64-unknown-linux-musl",
-            "c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9",
+            "178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80",
         ),
         ("linux", "aarch64") => (
             "aarch64-unknown-linux-musl",
-            "505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230",
+            "3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918",
         ),
         ("macos", "x86_64") => (
             "x86_64-apple-darwin",
-            "9e828824e52e12bd9c164859e893f0fb344cb3811faf7ea708f3c718d108c100",
+            "6147262d206bc0ab3ceff0bae4abdcbc22e9e0ff9993aea1f1d56217b84157de",
         ),
         ("macos", "aarch64") => (
             "aarch64-apple-darwin",
-            "d2658c9a24bab25a24fdc1917cb5b614b7c20a4ce8f363e5303d37b7e699d5ec",
+            "64d017986906adbec6cadbae46d3c43ede9ce9a330c5a79fc4f00aaa80abecb1",
         ),
         ("windows", "x86_64") => (
             "x86_64-pc-windows-msvc",
-            "d96117e04c04449151a84818596356df7887026809f6fb988817ff76460d1073",
+            "70c0123db19dca4599c572908846b974c4e1a24525e34a311ce2c6476504ca22",
         ),
         ("windows", "aarch64") => (
             "aarch64-pc-windows-msvc",
-            "5c6ccc53c310bbcfaf5909f1ca77ea0b8fe237c4c6c553ae342a7c88e23170c2",
+            "48c797c348701e6afd1f16df28edbfb16713163c08829608b14aae40c65c7b5c",
         ),
         _ => return None,
     })

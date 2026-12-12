@@ -1331,12 +1331,20 @@ class BootstrapDispatchTests(unittest.TestCase):
                 '  destination="${@: -1}"\n'
                 '  mkdir -p "$destination/assets/project-bootstrap"\n'
                 '  touch "$destination/Cargo.toml"\n'
+                '  touch "$destination/rust-toolchain.toml"\n'
                 '  touch "$destination/assets/project-bootstrap/sync.py"\n'
                 'elif [[ "$1" == -C ]]; then\n'
                 '  printf "0123456789abcdef0123456789abcdef01234567\\n"\n'
                 'else exit 2; fi\n'
             )
             git.chmod(0o755)
+            rustup = bin_dir / "rustup"
+            rustup.write_text(
+                "#!/usr/bin/env bash\n"
+                '[[ "$*" == "show active-toolchain" && -f rust-toolchain.toml && -z ${RUSTUP_TOOLCHAIN+x} ]] || exit 2\n'
+                'printf "1.100.1-host (overridden by pinned source)\\n"\n'
+            )
+            rustup.chmod(0o755)
             python = bin_dir / "python-stub"
             call_log = root / "python-args"
             python.write_text(
@@ -1419,7 +1427,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                         self.assertIn(str(source_root / "Cargo.toml"), cargo_log.read_text().splitlines())
                         self.assertEqual(
                             (root / "cargo-env").read_text().splitlines(),
-                            [f"<unset>|<unset>|{project}|<unset>|{root / 'caller-cache'}|{root / 'caller-target'}|<unset>|<unset>|<unset>|<unset>|<unset>|<unset>|<unset>|0123456789abcdef0123456789abcdef01234567"],
+                            [f"<unset>|<unset>|{project}|<unset>|{root / 'caller-cache'}|{root / 'caller-target'}|<unset>|<unset>|<unset>|1.100.1-host|<unset>|<unset>|<unset>|0123456789abcdef0123456789abcdef01234567"],
                         )
             result = subprocess.run(
                 ["bash", str(updater)],
@@ -2366,6 +2374,53 @@ class BootstrapDispatchTests(unittest.TestCase):
                     self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
                     self.assertEqual(len((root / "cache" / "cargo.log").read_text().splitlines()), 2)
                     self.assertEqual((root / "cache" / "downstream-env.log").read_text().splitlines(), [expected, expected])
+
+    def test_bootstrap_builds_and_caches_the_manager_with_its_pinned_compiler(self) -> None:
+        for bootstrap in (BOOTSTRAP, REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh"):
+            with self.subTest(bootstrap=bootstrap), tempfile.TemporaryDirectory(prefix="bootstrap-manager-pin-") as temp:
+                root = Path(temp)
+                env, revision, _ = self.make_bootstrap_fixture(root, bootstrap)
+                cache = Path(env["RS_INFRA_CACHE_DIR"]) / "rs-infra"
+                manager = cache / "sources/rs-infra-tools" / revision
+                manager.mkdir(parents=True)
+                (manager / ".git").mkdir()
+                (manager / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
+                helper = manager / ".infra/lib/infra-tool.sh"
+                helper.parent.mkdir(parents=True)
+                helper.write_text('#!/usr/bin/env bash\n[[ "$RUSTUP_TOOLCHAIN" == consumer-toolchain ]]\n')
+                helper.chmod(0o755)
+                rustup = root / "bin/rustup"
+                rustup.write_text(
+                    "#!/usr/bin/env bash\n"
+                    '[[ "$*" == "show active-toolchain" && -f rust-toolchain.toml && -z ${RUSTUP_TOOLCHAIN+x} ]] || exit 2\n'
+                    'echo "1.100.1-fixture (overridden by manager)"\n'
+                )
+                rustup.chmod(0o755)
+                rustc = root / "bin/rustc"
+                rustc.write_text(
+                    "#!/usr/bin/env bash\n"
+                    '[[ "$RUSTUP_TOOLCHAIN" == "1.100.1-fixture" ]] || exit 2\n'
+                    'if [[ "$1" == -vV ]]; then echo "host: fixture-host"; else echo "rustc 1.100.1"; fi\n'
+                )
+                cargo = root / "bin/cargo"
+                cargo.rename(root / "bin/cargo-fixture")
+                cargo.write_text(
+                    "#!/usr/bin/env bash\n"
+                    '[[ "$RUSTUP_TOOLCHAIN" == "1.100.1-fixture" && -z ${RUSTC+x}${CARGO_BUILD_RUSTC+x} ]] || exit 2\n'
+                    'exec cargo-fixture "$@"\n'
+                )
+                cargo.chmod(0o755)
+                env.update(
+                    RUSTUP_TOOLCHAIN="consumer-toolchain",
+                    RUSTC="consumer-rustc",
+                    CARGO_BUILD_RUSTC="consumer-cargo-rustc",
+                    FIXTURE_CARGO_TARGET_DIR=str(cache / "build/manager" / revision / "fixture-host/rustc_1.100.1"),
+                )
+                result = self.run_bootstrap(bootstrap, env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(
+                    (cache / "tools/rs-infra-tools" / revision / "fixture-host/rustc_1.100.1/bin/rs-infra-tools").is_file()
+                )
 
     def test_bootstrap_fixture_ignores_outer_cache_and_shared_manager(self) -> None:
         for bootstrap in (REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh", REPO / ".infra/bootstrap.sh", REPO / "assets/bootstrap.sh"):

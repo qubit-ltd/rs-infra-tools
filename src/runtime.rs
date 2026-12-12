@@ -84,11 +84,12 @@ pub fn run_latest(project: &Path, tool: &str, args: &[String]) -> Result<i32> {
     }
 
     let cache = cache_root()?.join("rs-infra");
-    let host = host_target()?;
-    let rustc_release = rustc_release()?;
     // The stable project bootstrap uses this checkout for the dynamic shell
     // entrypoints and shared libraries invoked by infrastructure tools.
     let manager_source = manager_source(&cache)?;
+    let toolchain = manager_toolchain(&manager_source)?;
+    let host = host_target(toolchain.as_deref())?;
+    let rustc_release = rustc_release(toolchain.as_deref())?;
     let mut resolved = Vec::with_capacity(names.len());
     for name in names {
         let selected = find_tool(name)?;
@@ -104,7 +105,7 @@ pub fn run_latest(project: &Path, tool: &str, args: &[String]) -> Result<i32> {
             .join(format!("{}-{revision}-{host}-{rustc_release}.lock", selected.name));
         let _lock = CacheLock::acquire(&lock_path)?;
         let source_dir = cache.join("sources").join(selected.name).join(&revision);
-        let executable = ensure_built(selected, &revision, &source_dir, &tool_cache)?;
+        let executable = ensure_built(selected, &revision, &source_dir, &tool_cache, toolchain.as_deref())?;
         resolved.push(ResolvedTool {
             tool: selected,
             revision,
@@ -264,9 +265,10 @@ pub fn prewarm_with_style_analyzer(project: &Path) -> Result<()> {
 /// Returns an error for lookup, cache, installation, or snapshot failures.
 fn prepare_tools() -> Result<Vec<ResolvedTool>> {
     let cache = cache_root()?.join("rs-infra");
-    let host = host_target()?;
-    let rustc_release = rustc_release()?;
-    let _manager_source = manager_source(&cache)?;
+    let manager_source = manager_source(&cache)?;
+    let toolchain = manager_toolchain(&manager_source)?;
+    let host = host_target(toolchain.as_deref())?;
+    let rustc_release = rustc_release(toolchain.as_deref())?;
     let mut resolved = Vec::with_capacity(TOOLS.len());
     for tool in TOOLS {
         let revision = resolve_main(*tool)?;
@@ -281,7 +283,7 @@ fn prepare_tools() -> Result<Vec<ResolvedTool>> {
             .join(format!("{}-{revision}-{host}-{rustc_release}.lock", tool.name));
         let _lock = CacheLock::acquire(&lock_path)?;
         let source_dir = cache.join("sources").join(tool.name).join(&revision);
-        let executable = ensure_built(*tool, &revision, &source_dir, &tool_cache)?;
+        let executable = ensure_built(*tool, &revision, &source_dir, &tool_cache, toolchain.as_deref())?;
         resolved.push(ResolvedTool {
             tool: *tool,
             revision,
@@ -399,7 +401,14 @@ fn resolve_main(tool: Tool) -> Result<String> {
 /// - `revision`: immutable Git revision to build.
 /// - `source_dir`: cached source checkout for that revision.
 /// - `tool_cache`: cache directory for the executable and build artifacts.
-fn ensure_built(tool: Tool, revision: &str, source_dir: &Path, tool_cache: &Path) -> Result<PathBuf> {
+/// - `toolchain`: manager-selected compiler used for the cache key and build.
+fn ensure_built(
+    tool: Tool,
+    revision: &str,
+    source_dir: &Path,
+    tool_cache: &Path,
+    toolchain: Option<&str>,
+) -> Result<PathBuf> {
     let executable = tool_cache.join("bin").join(executable_file_name(tool.name));
     if executable.is_file() {
         return Ok(executable);
@@ -423,7 +432,7 @@ fn ensure_built(tool: Tool, revision: &str, source_dir: &Path, tool_cache: &Path
         }
     };
     let cargo = || {
-        let mut command = Command::new("cargo");
+        let mut command = toolchain_command("cargo", toolchain);
         command.current_dir(source_dir).env("CARGO_TARGET_DIR", &target_dir);
         if let Some(home) = &runner_home {
             command
@@ -645,9 +654,56 @@ fn cache_root() -> Result<PathBuf> {
         .context("RS_INFRA_CACHE_DIR, XDG_CACHE_HOME, or HOME must be set")
 }
 
-/// Returns the host target reported by the active Rust compiler.
-fn host_target() -> Result<String> {
-    let output = Command::new("rustc")
+/// Resolves the manager checkout's pinned compiler without consulting the
+/// project's toolchain override. Older manager revisions retain caller
+/// defaults.
+/// # Parameters
+/// - `source`: manager checkout containing the toolchain pin.
+fn manager_toolchain(source: &Path) -> Result<Option<String>> {
+    if !source.join("rust-toolchain.toml").is_file() {
+        return Ok(None);
+    }
+    let output = Command::new("rustup")
+        .args(["show", "active-toolchain"])
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .current_dir(source)
+        .output()
+        .context("failed to start rustup in the manager checkout")?;
+    if !output.status.success() {
+        bail!(
+            "failed to resolve the manager toolchain: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let text = String::from_utf8(output.stdout)?;
+    let toolchain = text
+        .split_whitespace()
+        .next()
+        .context("rustup did not report the manager toolchain")?;
+    Ok(Some(toolchain.to_owned()))
+}
+
+/// Applies the manager's compiler selection only to infrastructure build
+/// commands.
+/// # Parameters
+/// - `program`: executable to invoke.
+/// - `toolchain`: manager compiler selection, if the manager pins one.
+fn toolchain_command(program: &str, toolchain: Option<&str>) -> Command {
+    let mut command = Command::new(program);
+    if let Some(toolchain) = toolchain {
+        command
+            .env_remove("RUSTC")
+            .env_remove("CARGO_BUILD_RUSTC")
+            .env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    command
+}
+
+/// Returns the host target reported by the selected Rust compiler.
+/// # Parameters
+/// - `toolchain`: manager compiler selection, if the manager pins one.
+fn host_target(toolchain: Option<&str>) -> Result<String> {
+    let output = toolchain_command("rustc", toolchain)
         .arg("-vV")
         .output()
         .context("failed to start rustc")?;
@@ -661,10 +717,12 @@ fn host_target() -> Result<String> {
         .context("rustc -vV did not report the host target")
 }
 
-/// Returns a filesystem-safe representation of the active Rust compiler
+/// Returns a filesystem-safe representation of the selected Rust compiler
 /// version.
-fn rustc_release() -> Result<String> {
-    let output = Command::new("rustc")
+/// # Parameters
+/// - `toolchain`: manager compiler selection, if the manager pins one.
+fn rustc_release(toolchain: Option<&str>) -> Result<String> {
+    let output = toolchain_command("rustc", toolchain)
         .arg("--version")
         .output()
         .context("failed to start rustc")?;

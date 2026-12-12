@@ -13,10 +13,10 @@ runs:
   steps:
     - id: ensure
       shell: bash
+      working-directory: ${{ github.action_path }}/../../..
       run: |
         set -euo pipefail
-        package_root="${{ github.action_path }}/../../.."
-        cargo install --locked --path "$package_root" --force
+        env -u RUSTUP_TOOLCHAIN cargo install --locked --path . --force
         executable="$HOME/.cargo/bin/rs-infra-tools"
         test -x "$executable"
         echo "executable=$executable" >> "$GITHUB_OUTPUT"
