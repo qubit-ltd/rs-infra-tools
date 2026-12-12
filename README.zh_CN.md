@@ -94,7 +94,7 @@ manager 已登记 `rs-infra-platform`，Cargo 包名为 `qubit-infra-platform`�
 平台工具目前没有发布到 crates.io。本地开发时，也可以使用 Rust 1.94 或更高版本直接运行源码：
 
 ```bash
-cargo +1.94.0 run --manifest-path /path/to/rs-infra-platform/Cargo.toml --package qubit-infra-platform --bin rs-infra-platform -- --project . check
+cargo +1.100.1 run --manifest-path /path/to/rs-infra-platform/Cargo.toml --package qubit-infra-platform --bin rs-infra-platform -- --project . check
 ```
 
 执行 `check` 前，需要准备项目配置 `.infra/platform/platform.toml` 和本机配置 `~/.config/rs-infra/platform.toml`。项目在前者维护 suite 和目标平台，`update-infra.sh` 会保留这份配置。该入口不会自动在项目 CI 中启用平台任务；可选环境缺失时告警跳过，追加 `--require windows` 可要求实际执行 Windows 测试。默认清理本次运行文件，`--no-cleanup` 或 `RS_INFRA_PLATFORM_CLEANUP=0` 可保留文件，自建环境仍会停止。原有 `rs-infra-verify` 平台 suite 及其配置语义保持不变。
