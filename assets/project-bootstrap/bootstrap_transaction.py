@@ -13,6 +13,8 @@ import stat
 import tempfile
 from typing import Callable
 
+from project_toolchain import LEGACY_TOOLCHAIN, TOOLCHAIN
+
 JOURNAL = ".infra/bootstrap-transaction.json"
 
 
@@ -151,7 +153,11 @@ def recover(project: Path, safe_path: Callable[[Path, str], Path]) -> bool:
         target, original, intended = record
         destination = safe_path(project, target)
         read_only_root_hook = target == "project-ci-check.sh" and original == intended
-        if destination in seen or not (target.startswith(".infra/") or target == "update-infra.sh" or read_only_root_hook):
+        toolchain_write_or_read = target in (TOOLCHAIN, LEGACY_TOOLCHAIN) and (intended is not None or original is None)
+        if destination in seen or not (
+            target.startswith(".infra/") or target == "update-infra.sh"
+            or read_only_root_hook or toolchain_write_or_read
+        ):
             raise ValueError(f"invalid recovery target: {target}")
         seen.add(destination)
         before, after = decode(original), decode(intended)

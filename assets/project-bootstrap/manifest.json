@@ -48,6 +48,16 @@
       "executable": true
     },
     {
+      "source": "project_toolchain.py",
+      "target": ".infra/project_toolchain.py",
+      "executable": false
+    },
+    {
+      "source": "vendor/tomlkit-0.13.3-py3-none-any.whl",
+      "target": ".infra/vendor/tomlkit-0.13.3-py3-none-any.whl",
+      "executable": false
+    },
+    {
       "source": "files/.infra/bin/align-ci.sh",
       "target": ".infra/bin/align-ci.sh",
       "executable": true

@@ -18,8 +18,10 @@ import time
 
 import bootstrap_migrations as migrations
 from bootstrap_transaction import File, JOURNAL, Plan, project_lock, recover
+from project_toolchain import DEFAULTS, toolchain_update
 
 
+PACKAGE_ROOT = Path(__file__).resolve().parent
 SNAPSHOT = Path(".infra/bootstrap-source.json")
 TEMP_MARKER = ".rs-infra-bootstrap-temp"
 
@@ -408,17 +410,27 @@ def sync_project(project: Path, package: Path, args) -> int:
             raise ValueError("an infrastructure update was interrupted; run ./update-infra.sh to resume")
         recover(project, safe_path)
         print("Resumed interrupted bootstrap update")
+    plan = Plan(project, safe_path)
+
+    def read_project_bytes(target: str) -> bytes | None:
+        file = plan.read(target)
+        return file.data if file is not None else None
+
     if args.check:
-        _, drift = project_state(project)
+        snapshot, drift = project_state(project)
         if drift:
             print("locally modified or missing: " + ", ".join(drift))
             return 1
+        if DEFAULTS in snapshot["files"]:
+            target, data = toolchain_update(read_project_bytes(DEFAULTS), read_project_bytes, PACKAGE_ROOT / "vendor")
+            if data is not None:
+                print(f"{target} differs from the shared build toolchain; run ./update-infra.sh")
+                return 1
         print("installed shared config snapshot matches")
         return 0
 
     manifest = load_manifest(package)
     fresh_install = not safe_path(project, ".infra").exists()
-    plan = Plan(project, safe_path)
     plan.read(SNAPSHOT.as_posix())
     old_snapshot, drift = project_state(project)
     if args.configs_only:
@@ -450,6 +462,13 @@ def sync_project(project: Path, package: Path, args) -> int:
         if args.configs_only and pending and ".infra/ci/ci.toml" in managed:
             raise ValueError("run ./update-infra.sh to migrate project CI before refreshing shared config")
         migration_changes = plan.changes.copy()
+        toolchain_changed = None
+        if DEFAULTS in managed:
+            target, data = toolchain_update(managed[DEFAULTS], read_project_bytes, PACKAGE_ROOT / "vendor")
+            if data is not None:
+                existing = plan.read(target)
+                plan.write(target, File(data, existing.mode if existing else 0o644))
+                toolchain_changed = target
         current_targets = set(package_files)
         obsolete_targets = [
             target for target in old_snapshot.get("files", {})
@@ -469,14 +488,18 @@ def sync_project(project: Path, package: Path, args) -> int:
             if (
                 current == package_digest and old_snapshot.get("config_sources", {}) == config_versions
                 and not drift and bootstrap_config_update is None and not obsolete and not pending
+                and toolchain_changed is None
             ):
                 print("bootstrap snapshot matches upstream package and shared config")
                 return 0
-            print(f"bootstrap package differs: installed={current or 'missing'} upstream={package_digest}")
+            if current != package_digest:
+                print(f"bootstrap package differs: installed={current or 'missing'} upstream={package_digest}")
             if old_snapshot.get("config_sources", {}) != config_versions:
                 print("shared config contents differ")
             if drift:
                 print("locally modified or missing: " + ", ".join(drift))
+            if toolchain_changed is not None:
+                print(f"{toolchain_changed} differs from the shared build toolchain")
             if bootstrap_config_update is not None:
                 print("deprecated bootstrap profiles need cleanup")
             if obsolete:
