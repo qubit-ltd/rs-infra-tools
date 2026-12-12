@@ -1351,7 +1351,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             cargo.write_text(
                 "#!/usr/bin/env bash\n"
                 'printf "%s\\n" "$@" > "$CARGO_CALL_LOG"\n'
-                'printf "%s|%s|%s|%s|%s|%s\\n" "${RS_INFRA_SHARED_ROOT-<unset>}" "${RS_INFRA_TOOLS_BIN-<unset>}" "${RS_INFRA_PROJECT_ROOT-<unset>}" "${RS_INFRA_BIN_DIR-<unset>}" "${RS_INFRA_CACHE_DIR-<unset>}" "${CARGO_TARGET_DIR-<unset>}" > "$CARGO_ENV_LOG"\n'
+                'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n" "${RS_INFRA_SHARED_ROOT-<unset>}" "${RS_INFRA_TOOLS_BIN-<unset>}" "${RS_INFRA_PROJECT_ROOT-<unset>}" "${RS_INFRA_BIN_DIR-<unset>}" "${RS_INFRA_CACHE_DIR-<unset>}" "${CARGO_TARGET_DIR-<unset>}" "${RUSTC-<unset>}" "${RUSTC_WRAPPER-<unset>}" "${RUSTC_WORKSPACE_WRAPPER-<unset>}" "${RUSTUP_TOOLCHAIN-<unset>}" "${RUSTFLAGS-<unset>}" "${CARGO_ENCODED_RUSTFLAGS-<unset>}" "${RUSTDOC-<unset>}" "${RS_INFRA_SOURCE_REVISION-<unset>}" > "$CARGO_ENV_LOG"\n'
                 'exit "${CARGO_PREWARM_EXIT_STATUS:-0}"\n'
             )
             cargo.chmod(0o755)
@@ -1366,6 +1366,13 @@ class BootstrapDispatchTests(unittest.TestCase):
                 "RS_INFRA_SOURCE_REVISION": "stale-inherited-revision",
                 "RS_INFRA_CACHE_DIR": str(root / "caller-cache"),
                 "CARGO_TARGET_DIR": str(root / "caller-target"),
+                "RUSTC": "stale-rustc",
+                "RUSTC_WRAPPER": "stale-rustc-wrapper",
+                "RUSTC_WORKSPACE_WRAPPER": "stale-workspace-wrapper",
+                "RUSTUP_TOOLCHAIN": "stale-toolchain",
+                "RUSTFLAGS": "-C stale-rustflags",
+                "CARGO_ENCODED_RUSTFLAGS": "-C\x1fstale-encoded-rustflags",
+                "RUSTDOC": "stale-rustdoc",
             }
             stale_env = {
                 "RS_INFRA_SHARED_ROOT": str(root / "old-project/shared"),
@@ -1412,7 +1419,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                         self.assertIn(str(source_root / "Cargo.toml"), cargo_log.read_text().splitlines())
                         self.assertEqual(
                             (root / "cargo-env").read_text().splitlines(),
-                            [f"<unset>|<unset>|{project}|<unset>|{root / 'caller-cache'}|{root / 'caller-target'}"],
+                            [f"<unset>|<unset>|{project}|<unset>|{root / 'caller-cache'}|{root / 'caller-target'}|<unset>|<unset>|<unset>|<unset>|<unset>|<unset>|<unset>|0123456789abcdef0123456789abcdef01234567"],
                         )
             result = subprocess.run(
                 ["bash", str(updater)],
@@ -2338,10 +2345,6 @@ class BootstrapDispatchTests(unittest.TestCase):
                         original_target = str(root / original_target) if original_target else original_target
                         env["CARGO_TARGET_DIR"] = original_target
                     env["FIXTURE_CARGO_TARGET_DIR"] = original_target or f"{root}/cache/rs-infra/build/manager/{revision}/x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)"
-                    if original_target:
-                        env["CARGO_TARGET_DIR"] = original_target
-                    else:
-                        env.pop("CARGO_TARGET_DIR", None)
                     sentinel = root / "caller-sentinel"
                     sentinel.write_bytes(b"caller-owned\x00bytes\n")
                     sentinel.chmod(0o751)
@@ -2357,7 +2360,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                     self.assertEqual(cargo_lines[-1].split("|", 1)[1].split("|", 1)[0], manager_target)
                     installed = root / "cache" / "rs-infra/tools/rs-infra-tools" / revision / "x86_64-unknown-linux-gnu/rustc_1.94.0_(fake)/bin/rs-infra-tools"
                     self.assertEqual(installed.read_bytes(), Path(env["MANAGER_STUB"]).read_bytes())
-                    expected = "<unset>" if original_target in (None, "") else original_target
+                    expected = "<unset>" if original_target is None else original_target
                     self.assertEqual((root / "cache" / "downstream-env.log").read_text().splitlines(), [expected])
                     second = self.run_bootstrap(bootstrap, env)
                     self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
