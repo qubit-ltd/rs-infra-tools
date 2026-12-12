@@ -46,7 +46,14 @@ esac
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 config="$project_root/.infra/tools/defaults.toml"
 [[ -f $config ]] || fail "$config is missing; required field '$field'"
-if ! toolchain=$(python3 - "$config" "$field" <<'PY'
+if command -v python3 >/dev/null 2>&1; then
+  python_cmd=python3
+elif command -v python >/dev/null 2>&1; then
+  python_cmd=python
+else
+  fail 'Python 3.11 or later is required to read toolchain defaults'
+fi
+if ! toolchain=$("$python_cmd" - "$config" "$field" <<'PY'
 import sys
 import tomllib
 from pathlib import Path
