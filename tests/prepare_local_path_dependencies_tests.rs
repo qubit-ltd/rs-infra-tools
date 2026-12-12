@@ -102,6 +102,9 @@ fn test_cold_branch_checkout_uses_the_parent_bash_with_manifest_metadata() {
     fs::create_dir_all(&spaced_bash_directory).unwrap();
     let spaced_bash_name = format!("bash{}", std::env::consts::EXE_SUFFIX);
     let spaced_bash = spaced_bash_directory.join(spaced_bash_name);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_bash, &spaced_bash).expect("link Bash at a path containing spaces");
+    #[cfg(not(unix))]
     fs::copy(&real_bash, &spaced_bash).expect("copy Bash to a path containing spaces");
     let output = Command::new(&spaced_bash)
         .arg(helper_script())
