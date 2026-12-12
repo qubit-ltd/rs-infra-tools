@@ -3,7 +3,7 @@
 [![Rust CI](https://github.com/qubit-ltd/rs-infra-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/qubit-ltd/rs-infra-tools/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/endpoint?url=https://qubit-ltd.github.io/rs-infra-tools/coverage-badge.json)](https://qubit-ltd.github.io/rs-infra-tools/coverage/)
 [![Crates.io](https://img.shields.io/crates/v/qubit-infra-tools.svg?color=blue)](https://crates.io/crates/qubit-infra-tools)
-[![Rust](https://img.shields.io/badge/rust-1.94+-blue.svg?logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.100.1+-blue.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![English Document](https://img.shields.io/badge/Document-English-blue.svg)](README.md)
 
@@ -23,7 +23,7 @@ cargo install --git https://github.com/qubit-ltd/rs-infra-tools.git --tag v0.1.0
 ./update-infra.sh
 ```
 
-首次运行需要 Git、Python 3.10 或更高版本、Rust 1.94 或更高版本以及 Cargo。Git 和 Python 会获取 manager 的 `main` 并初始化 `.infra`；随后 Rust/Cargo 从源码构建 manager，并预热已登记工具。之后的默认更新会刷新受管理文件和已登记配置源的 `main` 内容，再预热 manager 和所有已登记工具仓库的最新 `main` 版本。若 `.infra` 已存在，根目录入口会交给其中的 bootstrap 执行这套更新流程。`--dry-run` 只列计划，`--status` 比较本地文件与上游内容；这两种模式都不会预热已登记工具。`--check` 仅检查本地快照且不联网。若同步成功但预热失败，快照已经安装，更新命令保留预热命令的非零退出码；运行 `./update-infra.sh --check` 检查快照，再根据输出补跑预热或重新执行更新。为兼容旧调用仍接受 `--yes`。执行更新时，manifest 中受管理文件的本地修改会被远端版本覆盖；项目自有配置只在适用的迁移规则下做局部修改。`rs-infra-tools` 仓库自身也会按完整 manifest 更新。CI 应在运行基础设施命令前执行 `--check`。
+首次运行需要 Git、Python 3.10 或更高版本、Rust <!-- rust-version -->1.100.1<!-- /rust-version --> 或更高版本以及 Cargo。Git 和 Python 会获取 manager 的 `main` 并初始化 `.infra`；随后 Rust/Cargo 从源码构建 manager，并预热已登记工具。之后的默认更新会刷新受管理文件和已登记配置源的 `main` 内容，再预热 manager 和所有已登记工具仓库的最新 `main` 版本。若 `.infra` 已存在，根目录入口会交给其中的 bootstrap 执行这套更新流程。`--dry-run` 只列计划，`--status` 比较本地文件与上游内容；这两种模式都不会预热已登记工具。`--check` 仅检查本地快照且不联网。若同步成功但预热失败，快照已经安装，更新命令保留预热命令的非零退出码；运行 `./update-infra.sh --check` 检查快照，再根据输出补跑预热或重新执行更新。为兼容旧调用仍接受 `--yes`。执行更新时，manifest 中受管理文件的本地修改会被远端版本覆盖；项目自有配置只在适用的迁移规则下做局部修改。`rs-infra-tools` 仓库自身也会按完整 manifest 更新。CI 应在运行基础设施命令前执行 `--check`。
 
 更新前可以用 `--dry-run` 查看待执行的配置迁移和差异。更新后将 `.infra/bootstrap-migrations.json` 随配置改动一起提交。如果更新器发现仍在用的自定义 hook，请先迁移其中的检查，再移除旧设置。恢复步骤和规则格式见[项目配置迁移](assets/project-bootstrap/migrations/README.md)。
 
@@ -91,7 +91,7 @@ manager 已登记 `rs-infra-platform`，Cargo 包名为 `qubit-infra-platform`�
 ./.infra/bin/infra-tool.sh rs-infra-platform --project . check
 ```
 
-平台工具目前没有发布到 crates.io。本地开发时，也可以使用 Rust 1.94 或更高版本直接运行源码：
+平台工具目前没有发布到 crates.io。本地开发时，也可以使用 Rust <!-- rust-version -->1.100.1<!-- /rust-version --> 或更高版本直接运行源码：
 
 ```bash
 cargo +1.100.1 run --manifest-path /path/to/rs-infra-platform/Cargo.toml --package qubit-infra-platform --bin rs-infra-platform -- --project . check
@@ -101,6 +101,8 @@ cargo +1.100.1 run --manifest-path /path/to/rs-infra-platform/Cargo.toml --packa
 
 `rs-infra-tools prewarm` 和通过 manager 调用的 `rs-infra-ci` 都会解析全部已登记工具。已登记的 GitHub 仓库必须保持可访问。工具成功解析后，其可执行文件会与其他工具一同放入 `RS_INFRA_BIN_DIR`；Windows 文件名带 `.exe` 后缀。已有按版本划分的工具缓存仍可复用。
 
+
+基础设施更新会将项目工具链、根 Cargo 清单的最低 Rust 版本和 README 的 Rust 徽章同步为共享的 `build_toolchain` 版本。要同步文档中的当前兼容性声明，可在仓库根目录或 `doc/`、`docs/` 下的 Markdown 文件中，用 `<!-- rust-version -->1.100.1<!-- /rust-version -->` 标记版本号。注释在渲染时隐藏。此标记用于当前要求。
 
 ## 能力与限制
 

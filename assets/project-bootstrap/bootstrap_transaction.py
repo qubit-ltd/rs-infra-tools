@@ -153,10 +153,13 @@ def recover(project: Path, safe_path: Callable[[Path, str], Path]) -> bool:
         target, original, intended = record
         destination = safe_path(project, target)
         read_only_root_hook = target == "project-ci-check.sh" and original == intended
-        toolchain_write_or_read = target in (TOOLCHAIN, LEGACY_TOOLCHAIN) and (intended is not None or original is None)
+        version_file = target in (TOOLCHAIN, LEGACY_TOOLCHAIN, "Cargo.toml") or (
+            target.endswith(".md") and ("/" not in target or target.startswith(("doc/", "docs/")))
+        )
+        version_write_or_read = version_file and (intended is not None or original is None)
         if destination in seen or not (
             target.startswith(".infra/") or target == "update-infra.sh"
-            or read_only_root_hook or toolchain_write_or_read
+            or read_only_root_hook or version_write_or_read
         ):
             raise ValueError(f"invalid recovery target: {target}")
         seen.add(destination)

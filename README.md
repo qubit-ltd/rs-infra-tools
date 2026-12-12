@@ -3,7 +3,7 @@
 [![Rust CI](https://github.com/qubit-ltd/rs-infra-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/qubit-ltd/rs-infra-tools/actions/workflows/ci.yml)
 [![Coverage](https://img.shields.io/endpoint?url=https://qubit-ltd.github.io/rs-infra-tools/coverage-badge.json)](https://qubit-ltd.github.io/rs-infra-tools/coverage/)
 [![Crates.io](https://img.shields.io/crates/v/qubit-infra-tools.svg?color=blue)](https://crates.io/crates/qubit-infra-tools)
-[![Rust](https://img.shields.io/badge/rust-1.94+-blue.svg?logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.100.1+-blue.svg?logo=rust)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![中文文档](https://img.shields.io/badge/文档-中文版-blue.svg)](README.zh_CN.md)
 
@@ -29,7 +29,7 @@ Run the stable root entry point from a Rust project:
 ./update-infra.sh
 ```
 
-The first run requires Git, Python 3.10 or later, Rust 1.94 or later, and Cargo. Git and Python fetch the manager's `main` branch and initialize `.infra`; Rust and Cargo then build the manager from source and prewarm its registered tools. Later default updates refresh managed files and shared configuration from their registered `main` branches, then prewarm the manager and all registered tool repositories at their latest `main` commits. When `.infra` already exists, the stable entry point delegates to its bootstrap to run this update flow. `--dry-run` lists planned changes and `--status` compares installed files with current upstream content; neither prewarms registered tools. `--check` verifies the local snapshot without fetching. If synchronization succeeds but prewarming fails, the snapshot is already installed and the update keeps the prewarm command's nonzero exit code; run `./update-infra.sh --check`, then retry prewarming as indicated by the output or rerun the update. `--yes` remains accepted for compatibility. During an update, remote versions overwrite local changes to files listed in the managed manifest. Project-owned configuration is edited only by an applicable migration. The `rs-infra-tools` repository itself receives the same full manifest update as other projects. CI should run `--check` before infrastructure commands.
+The first run requires Git, Python 3.10 or later, Rust <!-- rust-version -->1.100.1<!-- /rust-version --> or later, and Cargo. Git and Python fetch the manager's `main` branch and initialize `.infra`; Rust and Cargo then build the manager from source and prewarm its registered tools. Later default updates refresh managed files and shared configuration from their registered `main` branches, then prewarm the manager and all registered tool repositories at their latest `main` commits. When `.infra` already exists, the stable entry point delegates to its bootstrap to run this update flow. `--dry-run` lists planned changes and `--status` compares installed files with current upstream content; neither prewarms registered tools. `--check` verifies the local snapshot without fetching. If synchronization succeeds but prewarming fails, the snapshot is already installed and the update keeps the prewarm command's nonzero exit code; run `./update-infra.sh --check`, then retry prewarming as indicated by the output or rerun the update. `--yes` remains accepted for compatibility. During an update, remote versions overwrite local changes to files listed in the managed manifest. Project-owned configuration is edited only by an applicable migration. The `rs-infra-tools` repository itself receives the same full manifest update as other projects. CI should run `--check` before infrastructure commands.
 
 `--dry-run` shows pending configuration migrations and their diffs. Commit `.infra/bootstrap-migrations.json` with the migrated configuration. If the updater finds an active custom hook, move its checks before retiring the old settings. See [Project configuration migrations](assets/project-bootstrap/migrations/README.md) for recovery and migration rules.
 
@@ -105,7 +105,7 @@ The manager registers `rs-infra-platform` (Cargo package `qubit-infra-platform`)
 ./.infra/bin/infra-tool.sh rs-infra-platform --project . check
 ```
 
-The platform tool is not published on crates.io. For local source development, Rust 1.94 or later can also build and run a checkout directly:
+The platform tool is not published on crates.io. For local source development, Rust <!-- rust-version -->1.100.1<!-- /rust-version --> or later can also build and run a checkout directly:
 
 ```bash
 cargo +1.100.1 run --manifest-path /path/to/rs-infra-platform/Cargo.toml --package qubit-infra-platform --bin rs-infra-platform -- --project . check
@@ -114,6 +114,8 @@ cargo +1.100.1 run --manifest-path /path/to/rs-infra-platform/Cargo.toml --packa
 The tool reads project configuration from `.infra/platform/platform.toml` and host configuration from `~/.config/rs-infra/platform.toml`. The project owns its platform suites and target-platform lists; `update-infra.sh` preserves that file. Configure these before running `check`; it does not enable platform tasks in project CI automatically. Optional unavailable platforms warn and skip; `--require windows` requires actual Windows execution. Cleanup is enabled by default; `--no-cleanup` or `RS_INFRA_PLATFORM_CLEANUP=0` retains run files while owned environments still stop. The existing `rs-infra-verify` platform suite and its configuration retain their current meaning.
 
 Both `rs-infra-tools prewarm` and manager invocations of `rs-infra-ci` resolve every registered tool. The registered GitHub repositories must remain accessible. Once resolved, the platform executable is included in `RS_INFRA_BIN_DIR` alongside the other tools, with the `.exe` suffix on Windows. Existing revision-specific tool caches remain reusable.
+
+Bootstrap updates use the shared `build_toolchain` release for the project toolchain, the root Cargo manifest's minimum Rust version, and Rust badges in READMEs. To keep a compatibility statement current, wrap its version in `<!-- rust-version -->1.100.1<!-- /rust-version -->` in a Markdown file at the repository root or under `doc/` or `docs/`. The comments are hidden when rendered. Use the marker for current requirements only.
 
 ## Capabilities and limitations
 

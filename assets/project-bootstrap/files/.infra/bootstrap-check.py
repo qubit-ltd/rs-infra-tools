@@ -49,7 +49,7 @@ def main() -> int:
         return 1
     if ".infra/tools/defaults.toml" in snapshot.get("files", {}):
         sys.dont_write_bytecode = True
-        from project_toolchain import DEFAULTS, toolchain_update
+        from project_toolchain import DEFAULTS, project_version_updates
 
         def read(target: str) -> bytes | None:
             path = root / target
@@ -60,9 +60,9 @@ def main() -> int:
             return path.read_bytes()
 
         try:
-            target, data = toolchain_update(read(DEFAULTS), read, root / ".infra/vendor")
-            if data is not None:
-                raise ValueError(f"{target} differs from the shared build toolchain")
+            updates = project_version_updates(root, read(DEFAULTS), read, root / ".infra/vendor")
+            if updates:
+                raise ValueError("Rust version differs from the shared build toolchain: " + ", ".join(updates))
         except (OSError, ValueError) as error:
             print(f"{error}; run ./update-infra.sh", file=sys.stderr)
             return 1
