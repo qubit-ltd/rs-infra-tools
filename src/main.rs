@@ -102,8 +102,9 @@ mod tests {
     impl EnvVarGuard {
         fn set(name: &'static str, value: &std::ffi::OsStr) -> Self {
             let original = env::var_os(name);
-            // SAFETY: Tests that mutate process environment hold ENVIRONMENT_LOCK;
-            // the other test in this module only parses arguments and reads no environment.
+            // SAFETY: Tests that mutate process environment hold
+            // ENVIRONMENT_LOCK; the other test in this module only parses
+            // arguments and reads no environment.
             unsafe { env::set_var(name, value) };
             Self { name, original }
         }
@@ -112,10 +113,12 @@ mod tests {
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
             if let Some(value) = &self.original {
-                // SAFETY: See the synchronization guarantee in `EnvVarGuard::set`.
+                // SAFETY: See the synchronization guarantee in
+                // `EnvVarGuard::set`.
                 unsafe { env::set_var(self.name, value) };
             } else {
-                // SAFETY: See the synchronization guarantee in `EnvVarGuard::set`.
+                // SAFETY: See the synchronization guarantee in
+                // `EnvVarGuard::set`.
                 unsafe { env::remove_var(self.name) };
             }
         }
