@@ -32,9 +32,16 @@ elif '--output-path' in args:
     path = pathlib.Path(args[args.index('--output-path') + 1])
     path.parent.mkdir(parents=True, exist_ok=True)
     totals = {key: {'covered': 1, 'count': 1} for key in ('functions', 'lines', 'regions')}
-    path.write_text(json.dumps({'data': [{'totals': totals}]}), encoding='utf-8')
+    if '--json' in args:
+        path.write_text(json.dumps({'data': [{'totals': totals}]}), encoding='utf-8')
+    elif '--cobertura' in args:
+        path.write_text('<coverage/>', encoding='utf-8')
+    else:
+        path.write_text('report\\n', encoding='utf-8')
 elif '--output-dir' in args:
-    pathlib.Path(args[args.index('--output-dir') + 1]).mkdir(parents=True, exist_ok=True)
+    output = pathlib.Path(args[args.index('--output-dir') + 1])
+    (output / 'html').mkdir(parents=True, exist_ok=True)
+    (output / 'html/index.html').write_text('report\\n', encoding='utf-8')
 """, encoding="utf-8")
             cargo.chmod(0o755)
             env = os.environ.copy()
