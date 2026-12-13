@@ -47,11 +47,18 @@ for package_name in "${package_names[@]}"; do
     report_args+=(--package "$package_name")
 done
 [ "${#package_names[@]}" -gt 0 ] || { echo "error: coverage scope selected no packages" >&2; exit 1; }
-cargo llvm-cov report "${report_args[@]}" --json --output-path coverage.json
-cargo llvm-cov report "${report_args[@]}" --lcov --output-path lcov.info
-cargo llvm-cov report "${report_args[@]}" --cobertura --output-path target/llvm-cov/cobertura.xml
-cargo llvm-cov report "${report_args[@]}" --text --output-path coverage.txt
-cargo llvm-cov report "${report_args[@]}" --html --output-dir target/llvm-cov
+project_toolchain=$(cd "$project_root" && env -u RUSTUP_TOOLCHAIN rustup show active-toolchain)
+project_toolchain=${project_toolchain%% *}
+env -u LLVM_COV -u LLVM_PROFDATA "RUSTUP_TOOLCHAIN=$project_toolchain" \
+    cargo llvm-cov report "${report_args[@]}" --json --output-path coverage.json
+env -u LLVM_COV -u LLVM_PROFDATA "RUSTUP_TOOLCHAIN=$project_toolchain" \
+    cargo llvm-cov report "${report_args[@]}" --lcov --output-path lcov.info
+env -u LLVM_COV -u LLVM_PROFDATA "RUSTUP_TOOLCHAIN=$project_toolchain" \
+    cargo llvm-cov report "${report_args[@]}" --cobertura --output-path target/llvm-cov/cobertura.xml
+env -u LLVM_COV -u LLVM_PROFDATA "RUSTUP_TOOLCHAIN=$project_toolchain" \
+    cargo llvm-cov report "${report_args[@]}" --text --output-path coverage.txt
+env -u LLVM_COV -u LLVM_PROFDATA "RUSTUP_TOOLCHAIN=$project_toolchain" \
+    cargo llvm-cov report "${report_args[@]}" --html --output-dir target/llvm-cov
 jq -e '.data | type == "array" and length > 0' coverage.json >/dev/null
 jq '
   reduce .data[] as $item (
