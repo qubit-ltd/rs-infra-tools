@@ -114,6 +114,64 @@ b = {{ path = "../rs-dependency/derive" }}
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((checkout / "derive/Cargo.toml").read_text(), "# local change\n")
 
+    def test_trust_existing_path_dependencies_skips_branch_validation_without_bypassing_locked_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+
+            # Simulate an isolated snapshot without an origin remote and on a detached HEAD.
+            snapshot = root / "dependency"
+            package = snapshot / "pkg"
+            package.mkdir(parents=True)
+            (package / "Cargo.toml").write_text(
+                '[package]\nname = "fixture"\nversion = "0.1.0"\n\n'
+                '[dependencies]\nleaf = { path = "../../leaf" }\n'
+            )
+            self.git(snapshot, "init", "-b", "feature")
+            self.git(snapshot, "add", ".")
+            self.git(snapshot, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "snap")
+            snapshot_head = self.git(snapshot, "rev-parse", "HEAD")
+            self.git(snapshot, "checkout", "--detach", snapshot_head)
+
+            leaf_source = root / "leaf-source"
+            leaf_source.mkdir()
+            (leaf_source / "Cargo.toml").write_text('[package]\nname = "leaf"\nversion = "0.1.0"\n')
+            self.git(leaf_source, "init", "-b", "main")
+            self.git(leaf_source, "add", ".")
+            self.git(leaf_source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "leaf")
+
+            (project / "Cargo.toml").write_text(
+                "[workspace]\nmembers = []\n\n"
+                '[dependencies]\nfixture = { path = "../dependency/pkg" }\n\n'
+                "[workspace.metadata.rs-infra]\n"
+                "verify-path-dependency-branches = true\n\n"
+                '[workspace.metadata.rs-infra.path-dependencies."../dependency"]\n'
+                f'git = "{(root / "unavailable.git").as_uri()}"\n'
+                'branch = "development"\n\n'
+                '[workspace.metadata.rs-infra.path-dependencies."../leaf"]\n'
+                f'git = "{leaf_source.as_uri()}"\n'
+                'branch = "main"\n'
+            )
+
+            base_env = dict(os.environ, RS_INFRA_PROJECT_ROOT=str(project), RS_INFRA_NETWORK_MAX_ATTEMPTS="1")
+            command = ["bash", str(ROOT / ".infra/lib/prepare-local-path-dependencies.sh")]
+
+            default_run = subprocess.run(command, env=base_env, capture_output=True, text=True)
+            self.assertNotEqual(default_run.returncode, 0)
+            self.assertIn("No such remote 'origin'", default_run.stderr)
+
+            trusted_env = dict(base_env, RS_INFRA_TRUST_EXISTING_PATH_DEPENDENCIES="1")
+            trusted_run = subprocess.run(command, env=trusted_env, capture_output=True, text=True)
+            self.assertEqual(trusted_run.returncode, 0, trusted_run.stderr)
+            self.assertEqual(self.git(snapshot, "rev-parse", "HEAD"), snapshot_head)
+            self.assertEqual(self.git(snapshot, "remote"), "")
+            self.assertTrue((root / "leaf/Cargo.toml").is_file())
+
+            locked_run = subprocess.run([*command, "--check-locked"], env=trusted_env, capture_output=True, text=True)
+            self.assertNotEqual(locked_run.returncode, 0)
+            self.assertIn("No such remote 'origin'", locked_run.stderr)
+
     def git(self, directory, *arguments):
         return subprocess.check_output(["git", "-C", directory, *arguments], text=True).strip()
 

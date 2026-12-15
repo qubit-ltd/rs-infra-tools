@@ -32,6 +32,7 @@ def prepare(project, checkout_script, bash_executable, check_locked=False):
         verify_branch_dependencies(project)
         return 0
 
+    trust_existing = os.environ.get("RS_INFRA_TRUST_EXISTING_PATH_DEPENDENCIES") == "1"
     pending = [(project, project / "Cargo.toml", {})]
     visited = set()
     while pending:
@@ -86,7 +87,8 @@ def prepare(project, checkout_script, bash_executable, check_locked=False):
 
                 checkout, url, branch = repository_for(root, target, repositories)
                 if dependency_manifest.is_file() and branch is not None:
-                    validate_existing_branch_checkout(checkout, url, branch)
+                    if not trust_existing:
+                        validate_existing_branch_checkout(checkout, url, branch)
                 elif not dependency_manifest.is_file():
                     destination = os.path.relpath(checkout, project).replace(os.sep, "/")
                     package_relative = target.relative_to(checkout).as_posix()

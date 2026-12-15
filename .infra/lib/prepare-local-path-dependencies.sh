@@ -196,6 +196,7 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
     fi
     if is_checkout_root "$target"; then
         [[ "$mode" != --checkout-default && "$mode" != --checkout-branch ]] || continue
+        [[ "${RS_INFRA_TRUST_EXISTING_PATH_DEPENDENCIES:-0}" != 1 ]] || continue
         validate_existing_checkout "$relative_path" "$target" "$repository_url" "$revision"
         continue
     elif [[ -e "$target" || -L "$target" ]]; then
