@@ -315,6 +315,53 @@ class CargoUpdateTests(unittest.TestCase):
             self.assertNotIn(str(targetless_fixture / "Cargo.toml"), "\n".join(calls))
             self.assertIn("Skipping Cargo manifest without targets", result.stdout)
 
+    def test_runs_nested_manifest_updates_from_crate_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            outer = Path(directory) / "outer"
+            root = Path(directory) / "project"
+            nested = root / "crates/nested"
+            bin_dir = Path(directory) / "bin"
+            for path in (outer, root / ".infra/bin", root / "src", nested / "src", bin_dir):
+                path.mkdir(parents=True)
+
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "root-crate"\nversion = "0.1.0"\nedition = "2024"\n'
+                '[workspace]\nmembers = ["crates/nested"]\n'
+            )
+            (root / "src/lib.rs").write_text("")
+            (nested / "Cargo.toml").write_text(
+                '[package]\nname = "nested-crate"\nversion = "0.1.0"\nedition = "2024"\n'
+            )
+            (nested / "src/lib.rs").write_text("")
+
+            script = root / ".infra/bin/cargo-update.sh"
+            script.write_bytes(SCRIPT.read_bytes())
+            script.chmod(0o755)
+            cargo = bin_dir / "cargo"
+            cargo.write_text('#!/usr/bin/env bash\nprintf "%s|%s\\n" "$(pwd -P)" "$*" >> "$CARGO_UPDATE_LOG"\n')
+            cargo.chmod(0o755)
+
+            log = Path(directory) / "cargo-update.log"
+            env = os.environ.copy()
+            env.update(PATH=f"{bin_dir}:{env['PATH']}", CARGO_UPDATE_LOG=str(log))
+            result = subprocess.run(
+                ["bash", str(script)],
+                cwd=outer,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = log.read_text().splitlines()
+            self.assertEqual(
+                calls,
+                [
+                    f"{root.resolve()}|update",
+                    f"{nested.resolve()}|update --manifest-path {nested.resolve() / 'Cargo.toml'}",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
