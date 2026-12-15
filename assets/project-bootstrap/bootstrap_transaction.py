@@ -14,6 +14,7 @@ import tempfile
 from typing import Callable
 
 from project_toolchain import LEGACY_TOOLCHAIN, TOOLCHAIN
+from project_workflows import is_workflow_target
 
 JOURNAL = ".infra/bootstrap-transaction.json"
 
@@ -157,9 +158,10 @@ def recover(project: Path, safe_path: Callable[[Path, str], Path]) -> bool:
             target.endswith(".md") and ("/" not in target or target.startswith(("doc/", "docs/")))
         )
         version_write_or_read = version_file and (intended is not None or original is None)
+        workflow_write_or_read = is_workflow_target(target) and (intended is not None or original is None)
         if destination in seen or not (
             target.startswith(".infra/") or target == "update-infra.sh"
-            or read_only_root_hook or version_write_or_read
+            or read_only_root_hook or version_write_or_read or workflow_write_or_read
         ):
             raise ValueError(f"invalid recovery target: {target}")
         seen.add(destination)

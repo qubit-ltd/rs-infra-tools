@@ -53,6 +53,11 @@
       "executable": false
     },
     {
+      "source": "project_workflows.py",
+      "target": ".infra/project_workflows.py",
+      "executable": false
+    },
+    {
       "source": "vendor/tomlkit-0.13.3-py3-none-any.whl",
       "target": ".infra/vendor/tomlkit-0.13.3-py3-none-any.whl",
       "executable": false

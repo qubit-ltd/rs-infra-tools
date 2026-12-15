@@ -828,6 +828,103 @@ class ProjectBootstrapSyncTests(unittest.TestCase):
         snapshot, _ = sync.project_state(self.project)
         self.assertEqual(snapshot["source_repository"], "https://github.com/qubit-ltd/rs-infra-tools.git")
 
+    def test_sync_rewrites_pinned_rs_infra_ci_workflows_to_main_and_checks_drift(self) -> None:
+        shutil.copyfile(PACKAGE / "files/.infra/bootstrap-check.py", self.package / "source/bootstrap-check.py")
+        shutil.copyfile(PACKAGE / "project_workflows.py", self.package / "source/project_workflows.py")
+        (self.package / "manifest.json").write_text(json.dumps({
+            "version": 1,
+            "files": [
+                {"source": "source/tool.sh", "target": ".infra/tool.sh", "executable": True},
+                {"source": "source/bootstrap-check.py", "target": ".infra/bootstrap-check.py", "executable": True},
+                {"source": "source/project_workflows.py", "target": ".infra/project_workflows.py", "executable": False},
+            ],
+        }))
+        workflows = self.project / ".github/workflows"
+        workflows.mkdir(parents=True)
+        ci_yml = workflows / "ci.yml"
+        original_ci = (
+            "name: Rust CI\r\n"
+            "jobs:\r\n"
+            "  ci:\r\n"
+            "    uses: qubit-ltd/rs-infra-ci/.github/workflows/github-ci.yml@b531afdc0f7b8bf44d0477b114da2d1450c2e5c8\r\n"
+            "  v2:\r\n"
+            "    uses: 'qubit-ltd/rs-infra-ci/.github/workflows/github-ci-v2.yml@v1.2.3' # pinned\r\n"
+            "  other:\r\n"
+            "    steps:\r\n"
+            "      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09\r\n"
+        )
+        ci_yml.write_bytes(original_ci.encode("utf-8"))
+        vendored = workflows / "rs-infra-ci.yaml"
+        vendored_content = (
+            "# Vendored from qubit-ltd/rs-infra-ci/.github/workflows/github-ci.yml@2f0f1631\n"
+            "# uses: qubit-ltd/rs-infra-ci/.github/workflows/github-ci.yml@2f0f1631\n"
+            "name: Vendored\n"
+        )
+        vendored.write_text(vendored_content, encoding="utf-8")
+
+        dry = self.run_sync("--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn(".github/workflows/ci.yml", dry.stdout)
+        self.assertNotIn(".github/workflows/rs-infra-ci.yaml", dry.stdout)
+        self.assertEqual(ci_yml.read_bytes(), original_ci.encode("utf-8"))
+
+        updated = self.run_sync("--yes")
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        expected_ci = (
+            "name: Rust CI\r\n"
+            "jobs:\r\n"
+            "  ci:\r\n"
+            "    uses: qubit-ltd/rs-infra-ci/.github/workflows/github-ci.yml@main\r\n"
+            "  v2:\r\n"
+            "    uses: 'qubit-ltd/rs-infra-ci/.github/workflows/github-ci-v2.yml@main' # pinned\r\n"
+            "  other:\r\n"
+            "    steps:\r\n"
+            "      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09\r\n"
+        )
+        self.assertEqual(ci_yml.read_bytes(), expected_ci.encode("utf-8"))
+        self.assertEqual(vendored.read_text(encoding="utf-8"), vendored_content)
+
+        # Idempotent when already @main.
+        repeat = self.run_sync("--yes")
+        self.assertEqual(repeat.returncode, 0, repeat.stderr)
+        self.assertIn("already up to date", repeat.stdout)
+        self.assertEqual(self.run_sync("--status").returncode, 0)
+        self.assertEqual(self.run_sync("--check").returncode, 0)
+
+        # Re-pinning to a SHA is caught by --status, --check, and installed bootstrap-check.py.
+        ci_yml.write_bytes(original_ci.encode("utf-8"))
+        status = self.run_sync("--status")
+        self.assertEqual(status.returncode, 1, status.stdout + status.stderr)
+        self.assertIn("GitHub CI workflow ref must use @main: .github/workflows/ci.yml", status.stdout)
+
+        check = self.run_sync("--check")
+        self.assertEqual(check.returncode, 1, check.stdout + check.stderr)
+        self.assertIn("GitHub CI workflow ref must use @main: .github/workflows/ci.yml", check.stdout)
+
+        # Verify installed bootstrap-check.py also fails on pinned SHA and passes after fixing.
+        checker = subprocess.run(
+            [sys.executable, "-B", str(self.project / ".infra/bootstrap-check.py")],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(checker.returncode, 1, checker.stdout + checker.stderr)
+        self.assertIn("GitHub CI workflow ref must use @main: .github/workflows/ci.yml", checker.stderr)
+
+        ci_yml.write_bytes(expected_ci.encode("utf-8"))
+        checker_ok = subprocess.run(
+            [sys.executable, "-B", str(self.project / ".infra/bootstrap-check.py")],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(checker_ok.returncode, 0, checker_ok.stdout + checker_ok.stderr)
+
+    def test_manifest_installs_project_workflows_helper(self) -> None:
+        manifest = sync.load_manifest(PACKAGE)
+        self.assertIn(
+            {"source": "project_workflows.py", "target": ".infra/project_workflows.py", "executable": False},
+            manifest["files"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ import time
 import bootstrap_migrations as migrations
 from bootstrap_transaction import File, JOURNAL, Plan, project_lock, recover
 from project_toolchain import DEFAULTS, project_version_updates
+from project_workflows import project_workflow_updates
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -427,6 +428,11 @@ def sync_project(project: Path, package: Path, args) -> int:
                 print("Rust version differs from the shared build toolchain: " + ", ".join(updates))
                 print("run ./update-infra.sh")
                 return 1
+        workflow_updates = project_workflow_updates(project, read_project_bytes)
+        if workflow_updates:
+            print("GitHub CI workflow ref must use @main: " + ", ".join(workflow_updates))
+            print("run ./update-infra.sh")
+            return 1
         print("installed shared config snapshot matches")
         return 0
 
@@ -469,6 +475,10 @@ def sync_project(project: Path, package: Path, args) -> int:
             for target, data in version_updates.items():
                 existing = plan.read(target)
                 plan.write(target, File(data, existing.mode if existing else 0o644))
+        workflow_updates = project_workflow_updates(project, read_project_bytes)
+        for target, data in workflow_updates.items():
+            existing = plan.read(target)
+            plan.write(target, File(data, existing.mode if existing else 0o644))
         current_targets = set(package_files)
         obsolete_targets = [
             target for target in old_snapshot.get("files", {})
@@ -488,7 +498,7 @@ def sync_project(project: Path, package: Path, args) -> int:
             if (
                 current == package_digest and old_snapshot.get("config_sources", {}) == config_versions
                 and not drift and bootstrap_config_update is None and not obsolete and not pending
-                and not version_updates
+                and not version_updates and not workflow_updates
             ):
                 print("bootstrap snapshot matches upstream package and shared config")
                 return 0
@@ -500,6 +510,8 @@ def sync_project(project: Path, package: Path, args) -> int:
                 print("locally modified or missing: " + ", ".join(drift))
             if version_updates:
                 print("Rust version differs from the shared build toolchain: " + ", ".join(version_updates))
+            if workflow_updates:
+                print("GitHub CI workflow ref must use @main: " + ", ".join(workflow_updates))
             if bootstrap_config_update is not None:
                 print("deprecated bootstrap profiles need cleanup")
             if obsolete:
