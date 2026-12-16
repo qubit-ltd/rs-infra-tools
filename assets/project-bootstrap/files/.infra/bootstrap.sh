@@ -246,6 +246,13 @@ coverage_child_lock=
 coverage_acquiring=false
 coverage_pending_signal=
 coverage_pending_status=0
+coverage_cargo_dir=
+coverage_cleanup_cargo_dir() {
+    if [[ -n "$coverage_cargo_dir" && -d "$coverage_cargo_dir" ]]; then
+        rm -rf -- "$coverage_cargo_dir"
+    fi
+    coverage_cargo_dir=
+}
 if [[ "$entrypoint" == ".infra/bin/coverage.sh" ]]; then
     coverage_lock_requested=true
 elif [[ "$entrypoint" == ".infra/bin/ci-check.sh" ]]; then
@@ -307,6 +314,7 @@ coverage_transaction_finish() {
         if [[ "$rollback_failed" == true && "$task_status" == 0 ]]; then
             task_status=1
         fi
+        coverage_cleanup_cargo_dir
         exit "$task_status"
     fi
     if [[ "$coverage_child_owned" == true && "$coverage_child_published" != true ]]; then
@@ -323,6 +331,7 @@ coverage_transaction_finish() {
             fi
         fi
         if [[ "$rollback_failed" == true && "$task_status" == 0 ]]; then task_status=1; fi
+        coverage_cleanup_cargo_dir
         exit "$task_status"
     fi
     if [[ "$coverage_lock_owned" == true ]]; then
@@ -389,6 +398,7 @@ coverage_transaction_finish() {
             task_status=1
         fi
     fi
+    coverage_cleanup_cargo_dir
     exit "$task_status"
 }
 
@@ -401,6 +411,7 @@ coverage_transaction_signal() {
         fi
         return 0
     fi
+    coverage_cleanup_cargo_dir
     if [[ "$coverage_child_owned" == true && "$coverage_child_published" != true ]]; then
         echo "error: bootstrap received $signal_name before publishing nested coverage lock; rolling back owned child slot at $coverage_child_lock." >&2
         exit "$exit_status"
@@ -646,6 +657,12 @@ case "$entrypoint" in
         run_latest rs-infra-ci --project "$project_root" "$@" check
         ;;
     .infra/bin/coverage.sh)
+        coverage_cargo_dir=$(mktemp -d "/tmp/rs-infra-coverage.XXXXXX") || {
+            echo "error: unable to create temporary coverage build directory" >&2
+            exit 1
+        }
+        export CARGO_LLVM_COV_TARGET_DIR="$coverage_cargo_dir"
+        export CARGO_LLVM_COV_BUILD_DIR="$coverage_cargo_dir"
         prepare_dependencies
         run_latest rs-infra-coverage --project "$project_root" collect "$@"
         "$shared_root/.infra/lib/coverage-report.sh"

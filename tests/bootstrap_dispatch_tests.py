@@ -166,6 +166,7 @@ class BootstrapDispatchTests(unittest.TestCase):
         )
         (shared / ".infra/lib/coverage-report.sh").write_text(
             '#!/usr/bin/env bash\n'
+            'printf "report-build-dir:%s:%s\\n" "$CARGO_LLVM_COV_TARGET_DIR" "$CARGO_LLVM_COV_BUILD_DIR" >> "$CALL_LOG"\n'
             'printf "report:%s\\n" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
             'if [[ "${REPORT_FAIL:-0}" != 0 ]]; then exit "$REPORT_FAIL"; fi\n'
             'if [[ "${REPORT_SKIP:-0}" == 1 ]]; then exit 0; fi\n'
@@ -187,6 +188,7 @@ class BootstrapDispatchTests(unittest.TestCase):
         manager = root / "manager"
         manager.write_text(
             '#!/usr/bin/env bash\n'
+            'if [[ "$*" == *rs-infra-coverage* ]]; then printf "collect-build-dir:%s:%s\\n" "$CARGO_LLVM_COV_TARGET_DIR" "$CARGO_LLVM_COV_BUILD_DIR" >> "$CALL_LOG"; fi\n'
             'printf "manager:%s:%s\\n" "$*" "$(test -d "$RS_INFRA_PROJECT_ROOT/target/infra/coverage-run.lock" && echo locked || echo unlocked)" >> "$CALL_LOG"\n'
             'if [[ -n "${BLOCK_MARKER:-}" && "$*" == *rs-infra-coverage* && ( -z "${BLOCK_MATCH:-}" || "$*" == *"$BLOCK_MATCH"* ) ]]; then\n'
             '  touch "$BLOCK_MARKER"; [[ -z "${BLOCK_WRITER_PID_FILE:-}" ]] || printf "%s\\n" "$$" > "$BLOCK_WRITER_PID_FILE"\n'
@@ -593,9 +595,22 @@ class BootstrapDispatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-no-hook-") as temp:
             root = Path(temp)
             project, env, call_log = self.make_coverage_fixture(root)
+            external_input_dir = root / "external-input-build-dir"
+            external_input_dir.mkdir()
+            env["CARGO_LLVM_COV_TARGET_DIR"] = str(external_input_dir)
+            env["CARGO_LLVM_COV_BUILD_DIR"] = str(external_input_dir)
             result = self.run_coverage_entry(project, env, "coverage", "--plain")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((project / "coverage.json").read_text(encoding="utf-8"), "fresh-report\n")
+            build_dirs = [line.split(":", 1)[1].split(":") for line in call_log.read_text(encoding="utf-8").splitlines()
+                          if line.startswith(("collect-build-dir:", "report-build-dir:"))]
+            self.assertEqual(len(build_dirs), 2)
+            self.assertEqual(build_dirs[0][0], build_dirs[0][1])
+            self.assertEqual(build_dirs[1][0], build_dirs[1][1])
+            self.assertEqual(build_dirs[0][0], build_dirs[1][0])
+            self.assertNotEqual(Path(build_dirs[0][0]).resolve(), project.resolve())
+            self.assertNotEqual(Path(build_dirs[0][0]).resolve(), external_input_dir.resolve())
+            self.assertFalse(Path(build_dirs[0][0]).exists(), "the invocation scratch directory should be removed")
             call_log.unlink()
             rejected = self.run_coverage_entry(project, env, "coverage", "--check-project-files")
             self.assertEqual(rejected.returncode, 2)
