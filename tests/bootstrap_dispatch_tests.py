@@ -630,6 +630,44 @@ class BootstrapDispatchTests(unittest.TestCase):
             self.assertIn("unsupported legacy option --check-project-files", rejected.stderr)
             self.assertFalse(call_log.exists())
 
+    def test_coverage_scratch_cleanup_failure_is_reported_and_preserves_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-rm-failure-") as temp:
+            root = Path(temp)
+            project, env, call_log = self.make_coverage_fixture(root)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            real_rm = shutil.which("rm")
+            self.assertIsNotNone(real_rm)
+            rm = bin_dir / "rm"
+            rm.write_text(
+                "#!/usr/bin/env bash\n"
+                'for arg in "$@"; do\n'
+                '  if [[ "$arg" == /tmp/rs-infra-coverage.* ]]; then\n'
+                '    echo "injected rm failure for $arg" >&2\n'
+                '    exit 73\n'
+                '  fi\n'
+                'done\n'
+                'exec "$REAL_RM" "$@"\n',
+                encoding="utf-8",
+            )
+            rm.chmod(0o755)
+            result = self.run_coverage_entry(project, env | {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "REAL_RM": str(real_rm),
+            }, "coverage")
+
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("unable to remove temporary coverage build directory", result.stderr)
+            build_dirs = [Path(line.split(":", 2)[1]) for line in call_log.read_text(encoding="utf-8").splitlines()
+                          if line.startswith(("collect-build-dir:", "report-build-dir:"))]
+            self.assertTrue(build_dirs)
+            scratch = build_dirs[0]
+            self.assertIn(str(scratch), result.stderr)
+            self.assertTrue(scratch.is_dir(), "failed cleanup must preserve the residual directory")
+            self.assertEqual((project / "coverage.json").read_text(encoding="utf-8"), "fresh-report\n")
+            self.assertFalse((project / "target/infra/coverage-run.lock").exists())
+            shutil.rmtree(scratch)
+
     def test_ci_check_holds_transaction_for_nested_coverage_and_competitors_fail_fast(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-ci-coverage-lock-") as temp:
             root = Path(temp)
@@ -1900,6 +1938,42 @@ class BootstrapDispatchTests(unittest.TestCase):
                     "bootstrap:.infra/bin/ci-check.sh --dry-run:unset",
                 ],
             )
+
+    def test_local_ci_check_without_selection_uses_optional_12_group_matrix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-ci-local-matrix-") as temp:
+            root = Path(temp)
+            project = root / "project"
+            script_dir = project / ".infra/bin"
+            matrix_dir = project / ".infra/ci"
+            script_dir.mkdir(parents=True)
+            matrix_dir.mkdir(parents=True)
+            script = script_dir / "ci-check.sh"
+            shutil.copyfile(REPO / "assets/project-bootstrap/files/.infra/bin/ci-check.sh", script)
+            script.chmod(0o755)
+            calls = root / "calls"
+            (matrix_dir / "check-json-feature-matrix.py").write_text(
+                "#!/usr/bin/env python3\n"
+                'from pathlib import Path\n'
+                'Path("' + str(calls) + '").write_text("matrix:12-groups\\n")\n',
+                encoding="utf-8",
+            )
+            bootstrap = project / ".infra/bootstrap.sh"
+            bootstrap.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "bootstrap:%s\\n" "$*" >> "$CALLS"\n',
+                encoding="utf-8",
+            )
+            bootstrap.chmod(0o755)
+
+            result = subprocess.run(
+                ["bash", str(script)], env=os.environ | {
+                    "RUNNER_ENVIRONMENT": "local",
+                    "CALLS": str(calls),
+                }, capture_output=True, text=True, timeout=5,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["matrix:12-groups"])
 
     def test_ci_check_lock_does_not_follow_background_descendants(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-ci-lock-child-") as temp:
