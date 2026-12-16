@@ -338,10 +338,12 @@ coverage_transaction_finish() {
         if [[ -z "$coverage_transaction_dir" || ! -d "$coverage_transaction_dir" ]] ||
             ! mkdir "$coverage_transaction_dir/child-run.lock" 2>/dev/null; then
             echo "error: unable to close nested coverage admission; preserving coverage lock at $coverage_lock, child slot at ${coverage_transaction_dir:-$coverage_lock}/child-run.lock, and report backup at ${coverage_backup:-<none>}" >&2
+            coverage_cleanup_cargo_dir
             exit 1
         fi
         printf '%s\n' "$$" > "$coverage_transaction_dir/child-run.lock/pid" || {
             echo "error: unable to record coverage admission lock owner; preserving coverage lock at $coverage_lock and child slot at $coverage_transaction_dir/child-run.lock" >&2
+            coverage_cleanup_cargo_dir
             exit 1
         }
     fi

@@ -238,6 +238,16 @@ class BootstrapDispatchTests(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=10,
         )
 
+    def assert_coverage_scratch_clean(self, project: Path, call_log: Path) -> None:
+        lines = call_log.read_text(encoding="utf-8").splitlines()
+        build_dirs = [Path(line.split(":", 2)[1]) for line in lines
+                      if line.startswith(("collect-build-dir:", "report-build-dir:"))]
+        self.assertTrue(build_dirs, "coverage did not record its scratch directory")
+        for build_dir in build_dirs:
+            resolved = build_dir.resolve()
+            self.assertFalse(resolved.is_relative_to(project.resolve()), "scratch directory must be outside the repository")
+            self.assertFalse(build_dir.exists(), "the invocation scratch directory should be removed")
+
     def test_coverage_rejects_legacy_project_hook_flag_before_collection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-hook-") as temp:
             root = Path(temp)
@@ -267,20 +277,23 @@ class BootstrapDispatchTests(unittest.TestCase):
     def test_coverage_transaction_restores_old_report_before_output_and_keeps_new_diagnostic(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-coverage-recovery-") as temp:
             root = Path(temp)
-            project, env, _ = self.make_coverage_fixture(root)
+            project, env, call_log = self.make_coverage_fixture(root)
             report = project / "coverage.json"
             report.write_text("old-report\n", encoding="utf-8")
             failed_collection = self.run_coverage_entry(project, env | {"MANAGER_EXIT_STATUS": "23"}, "coverage")
             self.assertEqual(failed_collection.returncode, 23, failed_collection.stdout + failed_collection.stderr)
             self.assertEqual(report.read_text(encoding="utf-8"), "old-report\n")
+            self.assert_coverage_scratch_clean(project, call_log)
             failed_generation = self.run_coverage_entry(project, env | {"REPORT_FAIL": "31"}, "coverage")
             self.assertEqual(failed_generation.returncode, 31, failed_generation.stdout + failed_generation.stderr)
             self.assertEqual(report.read_text(encoding="utf-8"), "old-report\n")
+            self.assert_coverage_scratch_clean(project, call_log)
             failed_collection_with_output = self.run_coverage_entry(
                 project, env | {"MANAGER_EXIT_STATUS": "23", "MANAGER_REPORT_BEFORE_FAIL": "1"}, "coverage"
             )
             self.assertEqual(failed_collection_with_output.returncode, 23, failed_collection_with_output.stdout + failed_collection_with_output.stderr)
             self.assertEqual(report.read_text(encoding="utf-8"), "partial-report\n")
+            self.assert_coverage_scratch_clean(project, call_log)
             self.assertFalse((project / "target/infra/coverage-run.lock").exists())
 
     def test_coverage_parent_setup_failures_roll_back_and_retry(self) -> None:
