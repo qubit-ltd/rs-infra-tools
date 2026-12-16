@@ -48,7 +48,7 @@ unset _RS_INFRA_CI_CHECK_LOCK_WRAPPED
 if [[ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" && $# -eq 0 ]]; then
     local_matrix="$project_root/.infra/ci/check-json-feature-matrix.py"
     if [[ -f "$local_matrix" ]]; then
-        exec python3 "$local_matrix"
+        python3 "$local_matrix"
     fi
 fi
 

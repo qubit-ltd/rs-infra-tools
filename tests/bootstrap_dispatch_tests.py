@@ -1953,8 +1953,10 @@ class BootstrapDispatchTests(unittest.TestCase):
             calls = root / "calls"
             (matrix_dir / "check-json-feature-matrix.py").write_text(
                 "#!/usr/bin/env python3\n"
-                'from pathlib import Path\n'
-                'Path("' + str(calls) + '").write_text("matrix:12-groups\\n")\n',
+                "import os\n"
+                'with open(os.environ["CALLS"], "a", encoding="utf-8") as calls:\n'
+                '    calls.write("matrix:12-groups\\n")\n'
+                'raise SystemExit(int(os.environ.get("MATRIX_EXIT_STATUS", "0")))\n',
                 encoding="utf-8",
             )
             bootstrap = project / ".infra/bootstrap.sh"
@@ -1973,6 +1975,21 @@ class BootstrapDispatchTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                calls.read_text(encoding="utf-8").splitlines(),
+                ["matrix:12-groups", "bootstrap:.infra/bin/ci-check.sh"],
+            )
+
+            calls.unlink()
+            failed_matrix = subprocess.run(
+                ["bash", str(script)], env=os.environ | {
+                    "RUNNER_ENVIRONMENT": "local",
+                    "CALLS": str(calls),
+                    "MATRIX_EXIT_STATUS": "23",
+                }, capture_output=True, text=True, timeout=5,
+            )
+
+            self.assertEqual(failed_matrix.returncode, 23, failed_matrix.stdout + failed_matrix.stderr)
             self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["matrix:12-groups"])
 
     def test_ci_check_lock_does_not_follow_background_descendants(self) -> None:
