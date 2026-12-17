@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +9,80 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CargoPathDependenciesTests(unittest.TestCase):
+    def test_snapshot_prepares_and_checks_fixed_sha_after_branch_advances(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            source = root / "source"
+            source.mkdir()
+            package = source / "pkg"
+            package.mkdir()
+            manifest = package / "Cargo.toml"
+            manifest.write_text("[package]\nname='fixture'\nversion='0.1.0'\n")
+            self.git(source, "init", "-b", "development")
+            self.git(source, "add", ".")
+            self.git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "first")
+            pinned = self.git(source, "rev-parse", "HEAD")
+            bare = root / "remote.git"
+            subprocess.run(["git", "clone", "--bare", str(source), str(bare)], check=True, capture_output=True, text=True)
+            declaration = f'git = "{bare.as_uri()}"\nbranch = "development"\n'
+            (project / "Cargo.toml").write_text(
+                '[workspace]\nmembers=[]\n\n[dependencies]\nfixture={path="../dependency/pkg"}\n\n'
+                '[workspace.metadata.rs-infra.path-dependencies."../dependency"]\n' + declaration
+            )
+            snapshot = json.dumps([{"path": "../dependency", "url": bare.as_uri(), "branch": "development", "sha": pinned}])
+            env = dict(os.environ, RS_INFRA_PROJECT_ROOT=str(project), RS_INFRA_NETWORK_MAX_ATTEMPTS="1",
+                       RS_INFRA_PATH_DEPENDENCY_SNAPSHOT=snapshot)
+            command = ["bash", str(ROOT / ".infra/lib/prepare-local-path-dependencies.sh")]
+            prepared = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            checkout = root / "dependency"
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), pinned)
+            reused = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertEqual(reused.returncode, 0, reused.stderr)
+
+            manifest.write_text("[package]\nname='fixture'\nversion='0.1.0'\n# second\n")
+            self.git(source, "add", ".")
+            self.git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "second")
+            self.git(source, "push", str(bare), "development")
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), pinned)
+            checked = subprocess.run([*command, "--check-locked"], env=env, capture_output=True, text=True)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+            duplicate = dict(env, RS_INFRA_PATH_DEPENDENCY_SNAPSHOT=json.dumps([
+                {"path": "../dependency", "url": bare.as_uri(), "branch": "development", "sha": pinned},
+                {"path": "../dependency", "url": bare.as_uri(), "branch": "development", "sha": pinned},
+            ]))
+            rejected = subprocess.run(command, env=duplicate, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("duplicate", rejected.stderr)
+            omitted = dict(env, RS_INFRA_PATH_DEPENDENCY_SNAPSHOT="[]")
+            rejected = subprocess.run(command, env=omitted, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("missing declared", rejected.stderr)
+
+    def test_snapshot_rejects_source_branch_and_sha_mismatches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            (project / "Cargo.toml").write_text(
+                '[workspace]\nmembers=[]\n[workspace.metadata.rs-infra.path-dependencies."../dependency"]\n'
+                'git="https://example.invalid/dependency.git"\nbranch="development"\n'
+            )
+            command = ["python3", str(ROOT / ".infra/lib/prepare-cargo-path-dependencies.py"),
+                       str(project), str(ROOT / ".infra/lib/prepare-local-path-dependencies.sh"), "bash"]
+            for entry, expected in [
+                ({"path": "../dependency", "url": "https://other.invalid/repo.git", "branch": "development", "sha": "a" * 40}, "source mismatch"),
+                ({"path": "../dependency", "url": "https://example.invalid/dependency.git", "branch": "main", "sha": "a" * 40}, "branch mismatch"),
+                ({"path": "../dependency", "url": "https://example.invalid/dependency.git", "branch": "development", "sha": "bad"}, "invalid snapshot SHA"),
+            ]:
+                env = dict(os.environ, RS_INFRA_PATH_DEPENDENCY_SNAPSHOT=json.dumps([entry]))
+                result = subprocess.run(command, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
     def test_opt_in_branch_check_tracks_remote_head_without_touching_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

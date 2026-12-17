@@ -1,6 +1,7 @@
 """Materialize missing Cargo path dependencies before Cargo resolves them."""
 
 import glob
+import json
 import os
 from pathlib import Path
 import re
@@ -21,15 +22,16 @@ def dependency_tables(manifest):
 
 
 def prepare(project, checkout_script, bash_executable, check_locked=False):
+    snapshot = load_snapshot(project)
     if check_locked:
         with (project / "Cargo.toml").open("rb") as stream:
             manifest = tomllib.load(stream)
         enabled = manifest.get("workspace", {}).get("metadata", {}).get("rs-infra", {}).get(
             "verify-path-dependency-branches", False
         )
-        if not enabled:
+        if not enabled and snapshot is None:
             return 3
-        verify_branch_dependencies(project)
+        verify_branch_dependencies(project, snapshot)
         return 0
 
     trust_existing = os.environ.get("RS_INFRA_TRUST_EXISTING_PATH_DEPENDENCIES") == "1"
@@ -62,7 +64,8 @@ def prepare(project, checkout_script, bash_executable, check_locked=False):
                 )
                 if checked.returncode != 0:
                     raise ValueError(f"invalid Git branch {branch!r} for path dependency {path}")
-            configured_repositories[(directory / path).resolve()] = (entry["git"], branch)
+            snapshot_entry = snapshot.get((directory / path).resolve()) if snapshot is not None else None
+            configured_repositories[(directory / path).resolve()] = (entry["git"], branch, snapshot_entry)
         repositories = repositories | configured_repositories
         excluded = {
             Path(match).resolve()
@@ -85,7 +88,24 @@ def prepare(project, checkout_script, bash_executable, check_locked=False):
                     pending.append((root, dependency_manifest, repositories))
                     continue
 
-                checkout, url, branch = repository_for(root, target, repositories)
+                checkout, url, branch, snapshot_entry = repository_for(root, target, repositories)
+                if snapshot_entry is not None:
+                    sha = snapshot_entry["sha"]
+                    if dependency_manifest.is_file():
+                        verify_snapshot_checkout(checkout, url, target, sha)
+                    else:
+                        destination = os.path.relpath(checkout, project).replace(os.sep, "/")
+                        package_relative = target.relative_to(checkout).as_posix()
+                        subprocess.run(
+                            [bash_executable, str(checkout_script), "--checkout-default", destination,
+                             url, package_relative, sha], check=True,
+                        )
+                        verify_snapshot_checkout(checkout, url, target, sha)
+                    checkout_manifest = checkout / "Cargo.toml"
+                    if checkout_manifest.is_file():
+                        pending.append((checkout, checkout_manifest, repositories))
+                    pending.append((checkout, dependency_manifest, repositories))
+                    continue
                 if dependency_manifest.is_file() and branch is not None:
                     if not trust_existing:
                         validate_existing_branch_checkout(checkout, url, branch)
@@ -130,16 +150,16 @@ def prepare(project, checkout_script, bash_executable, check_locked=False):
 def repository_for(root, target, repositories):
     for candidate in (target, *target.parents):
         if candidate in repositories:
-            url, branch = repositories[candidate]
-            return candidate, url, branch
+            url, branch, *snapshot = repositories[candidate]
+            return candidate, url, branch, snapshot[0] if snapshot else None
     relative = Path(os.path.relpath(target, root))
     candidate = root
     for part in relative.parts:
         candidate = (candidate / part).resolve()
         if re.fullmatch(r"rs-[A-Za-z0-9_-]+", part):
-            return candidate, f"https://github.com/qubit-ltd/{part}.git", None
+            return candidate, f"https://github.com/qubit-ltd/{part}.git", None, None
     if (target / "Cargo.toml").is_file():
-        return target, "", None
+        return target, "", None, None
     raise ValueError(f"cannot infer the repository for {target}; set workspace.metadata.rs-infra.path-dependencies")
 
 
@@ -180,7 +200,69 @@ def validate_existing_branch_checkout(checkout, expected_url, branch):
         raise ValueError(f"existing checkout commit {revision} is not contained in configured branch ref {branch_ref}")
 
 
-def verify_branch_dependencies(project):
+def load_snapshot(project):
+    raw = os.environ.get("RS_INFRA_PATH_DEPENDENCY_SNAPSHOT")
+    if raw is None:
+        return None
+    try:
+        entries = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"invalid path dependency snapshot JSON: {error}") from error
+    if not isinstance(entries, list):
+        raise ValueError("path dependency snapshot must be a JSON array")
+    result = {}
+    manifest_path = project / "Cargo.toml"
+    with manifest_path.open("rb") as stream:
+        manifest = tomllib.load(stream)
+    directory = manifest_path.parent
+    declared = manifest.get("workspace", {}).get("metadata", {}).get("rs-infra", {}).get("path-dependencies", {})
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"path", "url", "branch", "sha"}:
+            raise ValueError("each path dependency snapshot entry must contain exactly path, url, branch, and sha")
+        path, url, branch, sha = (entry[key] for key in ("path", "url", "branch", "sha"))
+        if not all(isinstance(value, str) and value for value in (path, url, branch, sha)):
+            raise ValueError("snapshot path, url, branch, and sha must be non-empty strings")
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            raise ValueError(f"invalid snapshot SHA for {path}: expected 40 hexadecimal characters")
+        resolved = (directory / path).resolve()
+        if resolved in result:
+            raise ValueError(f"duplicate path dependency snapshot entry: {path}")
+        declaration = declared.get(path)
+        if not isinstance(declaration, dict):
+            raise ValueError(f"snapshot path {path!r} is not declared by the calling manifest")
+        if canonical_repository_url(url) != canonical_repository_url(declaration.get("git", "")):
+            raise ValueError(f"snapshot source mismatch for {path}")
+        if declaration.get("branch") != branch:
+            raise ValueError(f"snapshot branch mismatch for {path}")
+        result[resolved] = {"path": path, "url": url, "branch": branch, "sha": sha.lower()}
+    missing = set(declared) - {entry["path"] for entry in result.values()}
+    if missing:
+        raise ValueError(f"snapshot is missing declared path dependencies: {', '.join(sorted(missing))}")
+    return result
+
+
+def verify_snapshot_checkout(checkout, expected_url, package, sha):
+    if not checkout.is_dir():
+        raise ValueError(f"snapshot checkout is missing: {checkout}")
+    actual_root = git_output(checkout, "rev-parse", "--show-toplevel")
+    if Path(actual_root).resolve() != checkout.resolve():
+        raise ValueError(f"snapshot path {checkout} is not the repository root")
+    actual_url = git_output(checkout, "remote", "get-url", "origin")
+    if canonical_repository_url(actual_url) != canonical_repository_url(expected_url):
+        raise ValueError(f"snapshot origin mismatch at {checkout}: actual {actual_url}; expected {expected_url}")
+    actual_sha = git_output(checkout, "rev-parse", "--verify", "HEAD^{commit}").lower()
+    if actual_sha != sha:
+        raise ValueError(f"snapshot HEAD mismatch at {checkout}: actual {actual_sha}; expected {sha}")
+    status = git_output(checkout, "status", "--porcelain", "--untracked-files=all")
+    if status:
+        raise ValueError(f"snapshot checkout is dirty at {checkout}:\n{status}")
+    package_root = package.resolve()
+    checkout_root = checkout.resolve()
+    if not package_root.is_relative_to(checkout_root) or not (package_root / "Cargo.toml").is_file():
+        raise ValueError(f"snapshot package manifest is missing: {package / 'Cargo.toml'}")
+
+
+def verify_branch_dependencies(project, snapshot=None):
     pending = [(project, project / "Cargo.toml", {})]
     visited = set()
     while pending:
@@ -204,7 +286,8 @@ def verify_branch_dependencies(project):
             checked = subprocess.run(["git", "check-ref-format", "--branch", branch], capture_output=True, text=True)
             if checked.returncode != 0:
                 raise ValueError(f"invalid Git branch {branch!r} for path dependency {path}")
-            configured_repositories[(directory / path).resolve()] = (entry["git"], branch)
+            snapshot_entry = snapshot.get((directory / path).resolve()) if snapshot is not None else None
+            configured_repositories[(directory / path).resolve()] = (entry["git"], branch, snapshot_entry)
         repositories = repositories | configured_repositories
         excluded = {
             Path(match).resolve()
@@ -224,7 +307,13 @@ def verify_branch_dependencies(project):
                 if target.is_relative_to(root):
                     pending.append((root, target / "Cargo.toml", repositories))
                     continue
-                checkout, url, branch = repository_for(root, target, repositories)
+                checkout, url, branch, snapshot_entry = repository_for(root, target, repositories)
+                if snapshot_entry is not None:
+                    verify_snapshot_checkout(checkout, url, target, snapshot_entry["sha"])
+                    if (checkout / "Cargo.toml").is_file():
+                        pending.append((checkout, checkout / "Cargo.toml", repositories))
+                    pending.append((checkout, target / "Cargo.toml", repositories))
+                    continue
                 if branch is None:
                     continue
                 if not (target / "Cargo.toml").is_file():

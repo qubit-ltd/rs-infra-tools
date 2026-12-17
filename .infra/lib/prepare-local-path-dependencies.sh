@@ -36,7 +36,7 @@ case "$mode:$#" in
             exit
         fi
         ;;
-    --check-locked:1 | --checkout-default:3 | --checkout-default:4 | \
+    --check-locked:1 | --checkout-default:3 | --checkout-default:4 | --checkout-default:5 | \
         --checkout-branch:4 | --checkout-branch:5) ;;
     *) echo "usage: $0 [--check-locked]" >&2; exit 2 ;;
 esac
@@ -54,6 +54,9 @@ if [[ "$mode" == --check-locked && -f "$project_root/Cargo.toml" ]]; then
     set -e
     if (( metadata_status != 3 )); then
         exit "$metadata_status"
+    fi
+    if [[ -n "${RS_INFRA_PATH_DEPENDENCY_SNAPSHOT:-}" ]]; then
+        exit 0
     fi
 fi
 
@@ -74,6 +77,9 @@ if [[ "$mode" == --checkout-default || "$mode" == --checkout-branch ]]; then
         checkout_package=${5:-}
     elif [[ "$mode" == --checkout-default ]]; then
         checkout_package=${4:-}
+        if [[ "${5:-}" =~ ^[[:xdigit:]]{40}$ ]]; then
+            revision=${5,,}
+        fi
     fi
     if [[ -n "$checkout_package" ]]; then
         case "/$checkout_package/" in
