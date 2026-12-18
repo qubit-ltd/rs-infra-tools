@@ -260,6 +260,7 @@ def verify_snapshot_checkout(checkout, expected_url, package, sha):
     checkout_root = checkout.resolve()
     if not package_root.is_relative_to(checkout_root) or not (package_root / "Cargo.toml").is_file():
         raise ValueError(f"snapshot package manifest is missing: {package / 'Cargo.toml'}")
+    print(f"Verified Cargo path dependency package={package_root} expected_sha={sha} actual_head={actual_sha}")
 
 
 def verify_branch_dependencies(project, snapshot=None):

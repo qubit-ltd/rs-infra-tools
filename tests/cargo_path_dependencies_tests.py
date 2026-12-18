@@ -26,6 +26,14 @@ class CargoPathDependenciesTests(unittest.TestCase):
             pinned = self.git(source, "rev-parse", "HEAD")
             bare = root / "remote.git"
             subprocess.run(["git", "clone", "--bare", str(source), str(bare)], check=True, capture_output=True, text=True)
+            manifest.write_text("[package]\nname='fixture'\nversion='0.1.0'\n# second\n")
+            self.git(source, "add", ".")
+            self.git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "second")
+            advanced = self.git(source, "rev-parse", "HEAD")
+            self.git(source, "push", str(bare), "development")
+            self.assertEqual(self.git(bare, "symbolic-ref", "HEAD"), "refs/heads/development")
+            self.assertEqual(self.git(bare, "rev-parse", "HEAD"), advanced)
+            self.assertEqual(self.git(bare, "rev-parse", "refs/heads/development"), advanced)
             declaration = f'git = "{bare.as_uri()}"\nbranch = "development"\n'
             (project / "Cargo.toml").write_text(
                 '[workspace]\nmembers=[]\n\n[dependencies]\nfixture={path="../dependency/pkg"}\n\n'
@@ -39,14 +47,31 @@ class CargoPathDependenciesTests(unittest.TestCase):
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
             checkout = root / "dependency"
             self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), pinned)
+            self.assertEqual(self.git(checkout, "branch", "--show-current"), "")
+            self.assertEqual(self.git(checkout, "status", "--porcelain", "--untracked-files=all"), "")
+            self.assertTrue((checkout / "pkg/Cargo.toml").is_file())
+            output = prepared.stdout + prepared.stderr
+            self.assertIn(f"expected_sha={pinned}", output)
+            self.assertIn(f"actual_head={pinned}", output)
             reused = subprocess.run(command, env=env, capture_output=True, text=True)
             self.assertEqual(reused.returncode, 0, reused.stderr)
+            self.assertIn(f"actual_head={pinned}", reused.stdout + reused.stderr)
 
-            manifest.write_text("[package]\nname='fixture'\nversion='0.1.0'\n# second\n")
-            self.git(source, "add", ".")
-            self.git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "second")
-            self.git(source, "push", str(bare), "development")
-            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), pinned)
+            self.git(checkout, "fetch", "origin", "development")
+            self.git(checkout, "checkout", "--detach", advanced)
+            wrong_head = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertNotEqual(wrong_head.returncode, 0)
+            self.assertIn("HEAD mismatch", wrong_head.stderr)
+            self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), advanced)
+            self.git(checkout, "checkout", "--detach", pinned)
+            package_manifest = checkout / "pkg/Cargo.toml"
+            package_manifest.write_text(package_manifest.read_text() + "# dirty\n")
+            dirty = subprocess.run(command, env=env, capture_output=True, text=True)
+            self.assertNotEqual(dirty.returncode, 0)
+            self.assertIn("dirty", dirty.stderr)
+            self.assertIn("# dirty", package_manifest.read_text())
+            package_manifest.write_text("[package]\nname='fixture'\nversion='0.1.0'\n")
+            self.assertEqual(self.git(checkout, "status", "--porcelain", "--untracked-files=all"), "")
             checked = subprocess.run([*command, "--check-locked"], env=env, capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
 
@@ -61,6 +86,18 @@ class CargoPathDependenciesTests(unittest.TestCase):
             rejected = subprocess.run(command, env=omitted, capture_output=True, text=True)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("missing declared", rejected.stderr)
+
+    def test_checkout_default_rejects_invalid_explicit_sha(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, RS_INFRA_PROJECT_ROOT=directory,
+                       RS_INFRA_SHARED_ROOT=str(ROOT), RS_INFRA_NETWORK_MAX_ATTEMPTS="1")
+            result = subprocess.run(
+                ["bash", str(ROOT / ".infra/lib/prepare-local-path-dependencies.sh"),
+                 "--checkout-default", "../dependency", "https://example.invalid/dependency.git", "pkg", "bad"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("invalid explicit dependency SHA", result.stderr)
 
     def test_snapshot_rejects_source_branch_and_sha_mismatches(self):
         with tempfile.TemporaryDirectory() as directory:

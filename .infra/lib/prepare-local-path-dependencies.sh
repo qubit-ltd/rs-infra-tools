@@ -6,6 +6,7 @@ project_root=${RS_INFRA_PROJECT_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
 shared_root=${RS_INFRA_SHARED_ROOT:-$(cd "$script_dir/../.." && pwd -P)}
 checkout_branch=
 checkout_package=
+revision=
 config="$project_root/.infra/ci/local-path-dependencies.tsv"
 mode=${1:-prepare}
 
@@ -77,8 +78,14 @@ if [[ "$mode" == --checkout-default || "$mode" == --checkout-branch ]]; then
         checkout_package=${5:-}
     elif [[ "$mode" == --checkout-default ]]; then
         checkout_package=${4:-}
-        if [[ "${5:-}" =~ ^[[:xdigit:]]{40}$ ]]; then
+        if (( $# == 5 )); then
+            [[ "${5:-}" =~ ^[[:xdigit:]]{40}$ ]] || {
+                echo "error: invalid explicit dependency SHA '${5:-}' (expected 40 hexadecimal characters)" >&2
+                exit 2
+            }
             revision=${5,,}
+        else
+            revision=default
         fi
     fi
     if [[ -n "$checkout_package" ]]; then
@@ -90,7 +97,7 @@ if [[ "$mode" == --checkout-default || "$mode" == --checkout-branch ]]; then
             echo "error: invalid dependency package path '$checkout_package'" >&2; exit 2;
         }
     fi
-    exec 3< <(printf '%s\t%s\t%s\n' "$2" "$3" default)
+    exec 3< <(printf '%s\t%s\t%s\n' "$2" "$3" "$revision")
 else
     exec 3< "$config"
 fi
@@ -230,7 +237,7 @@ while IFS=$'\t' read -r relative_path repository_url revision; do
     trap cleanup EXIT
 
     checkout="$staging/checkout-${staging##*.}"
-    if [[ "$mode" == --checkout-default ]]; then
+    if [[ "$mode" == --checkout-default && "$revision" == default ]]; then
         infra_run_with_retry "clone $repository_url default branch" \
             git -c http.connectTimeout="${RS_INFRA_GIT_CONNECT_TIMEOUT_SECONDS:-30}" \
             clone --depth 1 -- "$repository_url" "$checkout"
