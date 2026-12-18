@@ -45,6 +45,7 @@ elif '--output-dir' in args:
 """, encoding="utf-8")
             cargo.chmod(0o755)
             env = os.environ.copy()
+            env.pop("RS_INFRA_COVERAGE_REPORT_DIR", None)
             env.update({"RS_INFRA_PROJECT_ROOT": str(project), "RS_INFRA_SHARED_ROOT": str(ROOT),
                         "TEST_CARGO_LOG": str(project / "cargo.log"), "PATH": str(project / "bin") + os.pathsep + env["PATH"]})
             result = subprocess.run(["bash", str(ROOT / ".infra/lib/coverage-report.sh")],
@@ -53,6 +54,17 @@ elif '--output-dir' in args:
             calls = (project / "cargo.log").read_text(encoding="utf-8").splitlines()
             self.assertTrue(any("llvm-cov report --package sample --json" in call for call in calls))
             self.assertEqual(json.loads((project / "ci-summary.json").read_text())["lines"]["covered"], 1)
+
+            report = project / "coverage-summary.md"
+            report.write_text("existing changes")
+            output = project / "separate reports"
+            env["RS_INFRA_COVERAGE_REPORT_DIR"] = str(output)
+            subprocess.run(["bash", str(ROOT / ".infra/lib/coverage-report.sh")], env=env, check=True)
+            self.assertEqual(report.read_text(), "existing changes")
+            for name in ("coverage-summary.md", "coverage.json", "coverage.txt", "coverage-badge.json",
+                         "lcov.info", "ci-summary.json", "target/llvm-cov/html/index.html",
+                         "target/llvm-cov/cobertura.xml"):
+                self.assertTrue((output / name).is_file(), name)
 
 
 if __name__ == "__main__":

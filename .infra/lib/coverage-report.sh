@@ -48,26 +48,27 @@ done
 project_toolchain=$(cd "$project_root" && env -u RUSTUP_TOOLCHAIN rustup show active-toolchain)
 project_toolchain=${project_toolchain%% *}
 
+report_root=${RS_INFRA_COVERAGE_REPORT_DIR:-$project_root}
 # Keep staged files beside the final paths so every rename is on one filesystem.
-mkdir -p "$project_root/target/llvm-cov"
+mkdir -p "$report_root/target/llvm-cov"
 python3 -c 'import os, sys; raise SystemExit(os.stat(sys.argv[1]).st_dev != os.stat(sys.argv[2]).st_dev)' \
-    "$project_root" "$project_root/target/llvm-cov" || {
-    echo "error: coverage report paths span filesystems; project: $project_root; llvm-cov: $project_root/target/llvm-cov" >&2
+    "$report_root" "$report_root/target/llvm-cov" || {
+    echo "error: coverage report paths span filesystems; project: $report_root; llvm-cov: $report_root/target/llvm-cov" >&2
     exit 1
 }
-stage_dir=$(mktemp -d "$project_root/.coverage-report.XXXXXX")
+stage_dir=$(mktemp -d "$report_root/.coverage-report.XXXXXX")
 backup_dir="$stage_dir/backup"
 mkdir "$backup_dir"
 published=false
 declare -a destinations=(
-    "$project_root/coverage.json"
-    "$project_root/lcov.info"
-    "$project_root/coverage.txt"
-    "$project_root/target/llvm-cov/html"
-    "$project_root/target/llvm-cov/cobertura.xml"
-    "$project_root/ci-summary.json"
-    "$project_root/coverage-badge.json"
-    "$project_root/coverage-summary.md"
+    "$report_root/coverage.json"
+    "$report_root/lcov.info"
+    "$report_root/coverage.txt"
+    "$report_root/target/llvm-cov/html"
+    "$report_root/target/llvm-cov/cobertura.xml"
+    "$report_root/ci-summary.json"
+    "$report_root/coverage-badge.json"
+    "$report_root/coverage-summary.md"
 )
 declare -a old_exists=() backup_paths=() replaced=()
 
@@ -205,5 +206,5 @@ done
 published=true
 rm -rf -- "$backup_dir"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-    cat "$project_root/coverage-summary.md" >> "$GITHUB_STEP_SUMMARY"
+    cat "$report_root/coverage-summary.md" >> "$GITHUB_STEP_SUMMARY"
 fi
