@@ -13,6 +13,7 @@ esac
 
 cache_home=${RS_INFRA_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/qubit}
 cache_root="$cache_home/rs-infra"
+[[ "$cache_root" == /* || "$cache_root" == [A-Za-z]:[\\/]* ]] || cache_root="$PWD/$cache_root"
 mkdir -p "$cache_root/sources" "$cache_root/tools" "$cache_root/locks" "$cache_root/build/manager"
 manager_repo=${RS_INFRA_TOOLS_REPOSITORY:-https://github.com/qubit-ltd/rs-infra-tools.git}
 case "$manager_repo" in
@@ -30,6 +31,10 @@ if [[ "$entrypoint" != ".infra/bin/bootstrap-update.sh" && -n "${RS_INFRA_SHARED
     shared_root=$RS_INFRA_SHARED_ROOT
     manager_bin=$RS_INFRA_TOOLS_BIN
 else
+    manager_cargo() (
+        cd "$shared_root" || exit
+        exec env CARGO_TARGET_DIR="$manager_target_dir" "$@"
+    )
     infra_retry() {
         local description="$1" attempt=1 max_attempts="${RS_INFRA_NETWORK_MAX_ATTEMPTS:-6}" delay="${RS_INFRA_NETWORK_RETRY_DELAY_SECONDS:-2}" status=0
         shift
@@ -126,8 +131,9 @@ else
     if [[ ! -x "$manager_bin" ]]; then
         mkdir -p "$(dirname "$manager_bin")"
         manager_target_dir=${CARGO_TARGET_DIR:-"$cache_root/build/manager/$manager_revision/$manager_host/$manager_version"}
-        infra_retry "fetch rs-infra-tools dependencies" env "${manager_toolchain_env[@]}" CARGO_TARGET_DIR="$manager_target_dir" cargo fetch --locked --manifest-path "$shared_root/Cargo.toml"
-        env "${manager_toolchain_env[@]}" CARGO_TARGET_DIR="$manager_target_dir" cargo build --release --locked --offline --manifest-path "$shared_root/Cargo.toml" \
+        [[ "$manager_target_dir" == /* || "$manager_target_dir" == [A-Za-z]:[\\/]* ]] || manager_target_dir="$PWD/$manager_target_dir"
+        infra_retry "fetch rs-infra-tools dependencies" manager_cargo env "${manager_toolchain_env[@]}" cargo fetch --locked --manifest-path "$shared_root/Cargo.toml"
+        manager_cargo env "${manager_toolchain_env[@]}" cargo build --release --locked --offline --manifest-path "$shared_root/Cargo.toml" \
             --package qubit-infra-tools --bin rs-infra-tools
         mkdir -p "$(dirname "$manager_bin")"
         cp "$manager_target_dir/release/rs-infra-tools" "$manager_bin.tmp"

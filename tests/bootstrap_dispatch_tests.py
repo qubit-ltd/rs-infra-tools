@@ -1424,6 +1424,7 @@ class BootstrapDispatchTests(unittest.TestCase):
             cargo_log = root / "cargo-args"
             cargo.write_text(
                 "#!/usr/bin/env bash\n"
+                'for arg in "$@"; do if [[ "$arg" == */Cargo.toml ]]; then [[ "${arg%/*}" == "$(pwd -P)" ]] || exit 2; fi; done\n'
                 'printf "%s\\n" "$@" > "$CARGO_CALL_LOG"\n'
                 'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n" "${RS_INFRA_SHARED_ROOT-<unset>}" "${RS_INFRA_TOOLS_BIN-<unset>}" "${RS_INFRA_PROJECT_ROOT-<unset>}" "${RS_INFRA_BIN_DIR-<unset>}" "${RS_INFRA_CACHE_DIR-<unset>}" "${CARGO_TARGET_DIR-<unset>}" "${RUSTC-<unset>}" "${RUSTC_WRAPPER-<unset>}" "${RUSTC_WORKSPACE_WRAPPER-<unset>}" "${RUSTUP_TOOLCHAIN-<unset>}" "${RUSTFLAGS-<unset>}" "${CARGO_ENCODED_RUSTFLAGS-<unset>}" "${RUSTDOC-<unset>}" "${RS_INFRA_SOURCE_REVISION-<unset>}" > "$CARGO_ENV_LOG"\n'
                 'exit "${CARGO_PREWARM_EXIT_STATUS:-0}"\n'
@@ -2417,6 +2418,7 @@ class BootstrapDispatchTests(unittest.TestCase):
         manager_stub.chmod(0o755)
         (bin_dir / "cargo").write_text(
             "#!/usr/bin/env bash\n"
+            'for arg in "$@"; do if [[ "$arg" == */Cargo.toml ]]; then [[ "${arg%/*}" == "$(pwd -P)" ]] || exit 2; fi; done\n'
             'printf "%s|%s|%s\\n" "$*" "${CARGO_TARGET_DIR-<unset>}" "${PATH}" >> "$CARGO_LOG"\n'
             'if [[ "${1:-}" == run ]]; then printf "%s|%s|%s|%s|%s|%s|%s\\n" "${RUSTC-<unset>}" "${RUSTC_WRAPPER-<unset>}" "${RUSTC_WORKSPACE_WRAPPER-<unset>}" "${RUSTUP_TOOLCHAIN-<unset>}" "${RUSTFLAGS-<unset>}" "${CARGO_ENCODED_RUSTFLAGS-<unset>}" "${RUSTDOC-<unset>}" >> "$RUNTIME_ENV_LOG"; fi\n'
             'if [[ "$*" == *prewarm* ]]; then exit "${CARGO_PREWARM_EXIT_STATUS:-0}"; fi\n'

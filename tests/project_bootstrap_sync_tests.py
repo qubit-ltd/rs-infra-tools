@@ -571,6 +571,36 @@ class ProjectBootstrapSyncTests(unittest.TestCase):
         defaults.write_text('build_toolchain = "1.94.0"\n')
         return defaults
 
+    def test_nested_crates_keep_their_manifest_and_toolchain_on_update_and_check(self) -> None:
+        self.write_manager_config()
+        (self.project / ".git").mkdir()
+        workspace_manifest = b'[workspace]\nmembers = ["crates/member"]\nexclude = ["crates/excluded"]\n[workspace.package]\nrust-version = "1.90.0"\n'
+        (self.project / "Cargo.toml").write_bytes(workspace_manifest)
+        workspace = self.project
+
+        for name, inherited in (("member", True), ("excluded", False)):
+            with self.subTest(crate=name):
+                self.project = workspace / "crates" / name
+                self.project.mkdir(parents=True)
+                cargo = b'[package]\nname = "' + name.encode() + b'"\n'
+                if inherited:
+                    cargo += b'rust-version.workspace = true\n'
+                (self.project / "Cargo.toml").write_bytes(cargo)
+
+                for args in ((), (), ("--check",)):
+                    result = self.run_sync(*args)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((self.project / "Cargo.toml").read_bytes(), cargo)
+                    self.assertFalse((self.project / "rust-toolchain.toml").exists())
+                    self.assertFalse((self.project / ".github").exists())
+
+        self.assertEqual((workspace / "Cargo.toml").read_bytes(), workspace_manifest)
+        self.project = workspace
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b'rust-version = "1.94.0"', (workspace / "Cargo.toml").read_bytes())
+        self.assertTrue((workspace / "rust-toolchain.toml").is_file())
+
     def test_manager_config_uses_package_checkout_without_cloning(self) -> None:
         defaults = self.write_manager_config()
         manifest = sync.load_manifest(self.package)
