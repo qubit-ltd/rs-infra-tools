@@ -1940,6 +1940,46 @@ class BootstrapDispatchTests(unittest.TestCase):
                 ],
             )
 
+    def test_ci_check_routes_darwin_fuzz_through_project_shim(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bootstrap-ci-darwin-fuzz-") as temp:
+            root = Path(temp)
+            project = root / "project"
+            script_dir = project / ".infra/bin"
+            darwin_dir = project / ".infra/ci/darwin"
+            bin_dir = root / "bin"
+            script_dir.mkdir(parents=True)
+            darwin_dir.mkdir(parents=True)
+            bin_dir.mkdir()
+            script = script_dir / "ci-check.sh"
+            shutil.copyfile(REPO / "assets/project-bootstrap/files/.infra/bin/ci-check.sh", script)
+            script.chmod(0o755)
+            uname = bin_dir / "uname"
+            uname.write_text("#!/usr/bin/env bash\nprintf 'Darwin\\n'\n", encoding="utf-8")
+            uname.chmod(0o755)
+            bootstrap = project / ".infra/bootstrap.sh"
+            bootstrap.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "saved-path=%s\\npath=%s\\n" "$RS_FS_LOCAL_CARGO_FUZZ_PATH" "$PATH" > "$CALLS"\n',
+                encoding="utf-8",
+            )
+            bootstrap.chmod(0o755)
+            calls = root / "calls"
+            original_path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+
+            result = subprocess.run(
+                ["bash", str(script), "--dry-run"], env=os.environ | {
+                    "PATH": original_path,
+                    "CALLS": str(calls),
+                    "RUNNER_ENVIRONMENT": "github-hosted",
+                }, capture_output=True, text=True, timeout=20,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            values = dict(line.split("=", 1) for line in calls.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(values["saved-path"], original_path)
+            self.assertEqual(values["path"].split(os.pathsep, 1)[0], str(darwin_dir.resolve()))
+            self.assertIn(original_path, values["path"])
+
     def test_local_ci_check_without_selection_uses_optional_12_group_matrix(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bootstrap-ci-local-matrix-") as temp:
             root = Path(temp)
