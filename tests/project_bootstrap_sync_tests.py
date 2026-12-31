@@ -102,6 +102,21 @@ class ProjectBootstrapSyncTests(unittest.TestCase):
             "--package-root", str(self.package), *args,
         ], input=input_text, text=True, capture_output=True)
 
+    def test_hundred_concurrent_updates_wait_for_the_project_lock(self) -> None:
+        processes = [
+            subprocess.Popen([
+                sys.executable, str(PACKAGE / "sync.py"), "--project-root", str(self.project),
+                "--package-root", str(self.package),
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            for _ in range(100)
+        ]
+        failures: list[tuple[int, str]] = []
+        for process in processes:
+            _, stderr = process.communicate(timeout=60)
+            if process.returncode != 0:
+                failures.append((process.returncode, stderr))
+        self.assertEqual(failures, [])
+
     def test_update_removes_unmanaged_path_dependency_table_and_deprecated_profile(self) -> None:
         upstream = sync.load_manifest(PACKAGE)
         manifest_path = self.package / "manifest.json"

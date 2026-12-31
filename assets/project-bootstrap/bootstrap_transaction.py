@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 from typing import Callable
 
 from project_toolchain import LEGACY_TOOLCHAIN, TOOLCHAIN
@@ -64,18 +66,22 @@ def project_lock(project: Path):
     directory = Path(tempfile.gettempdir()) / f"rs-infra-locks-{user}"
     directory.mkdir(mode=0o700, exist_ok=True)
     with (directory / identity).open("a+b") as lock:
-        try:
-            if os.name == "nt":
-                import msvcrt
+        if os.name == "nt":
+            import msvcrt
 
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+            while True:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                        raise
+                    time.sleep(0.05)
+        else:
+            import fcntl
 
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            raise ValueError("another infrastructure update is running") from error
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 

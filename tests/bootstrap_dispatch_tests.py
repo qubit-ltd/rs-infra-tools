@@ -2418,7 +2418,7 @@ class BootstrapDispatchTests(unittest.TestCase):
         manager_stub.chmod(0o755)
         (bin_dir / "cargo").write_text(
             "#!/usr/bin/env bash\n"
-            'for arg in "$@"; do if [[ "$arg" == */Cargo.toml ]]; then [[ "${arg%/*}" == "$(pwd -P)" ]] || exit 2; fi; done\n'
+            'for arg in "$@"; do if [[ "$arg" == */Cargo.toml ]]; then [[ "$(cd "${arg%/*}" && pwd -P)" == "$(pwd -P)" ]] || exit 2; fi; done\n'
             'printf "%s|%s|%s\\n" "$*" "${CARGO_TARGET_DIR-<unset>}" "${PATH}" >> "$CARGO_LOG"\n'
             'if [[ "${1:-}" == run ]]; then printf "%s|%s|%s|%s|%s|%s|%s\\n" "${RUSTC-<unset>}" "${RUSTC_WRAPPER-<unset>}" "${RUSTC_WORKSPACE_WRAPPER-<unset>}" "${RUSTUP_TOOLCHAIN-<unset>}" "${RUSTFLAGS-<unset>}" "${CARGO_ENCODED_RUSTFLAGS-<unset>}" "${RUSTDOC-<unset>}" >> "$RUNTIME_ENV_LOG"; fi\n'
             'if [[ "$*" == *prewarm* ]]; then exit "${CARGO_PREWARM_EXIT_STATUS:-0}"; fi\n'
@@ -2837,7 +2837,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                             pass
                     output_file.close()
 
-    def test_bootstrap_term_keeps_lock_until_cache_writer_exits(self) -> None:
+    def test_bootstrap_term_releases_lock_after_cache_writer_exits(self) -> None:
         bootstraps = (
             REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh",
             REPO / ".infra/bootstrap.sh",
@@ -2920,7 +2920,7 @@ class BootstrapDispatchTests(unittest.TestCase):
                         if parent.poll() is not None:
                             self.fail(f"bootstrap exited before cache writer started: {parent_output()}")
                         time.sleep(0.01)
-                    self.assertTrue(started.exists(), "fake cargo did not begin its build")
+                    self.assertTrue(started.exists(), f"fake cargo did not begin its build: {parent_output()}")
                     self.assertTrue(signal_sent.exists(), "fake cargo did not send TERM to its bootstrap parent")
                     self.assertIsNone(parent.poll(), "Bash must wait for its signaled cache writer")
                     self.assertTrue(lock.is_dir(), "the parent lock must remain while its child is gated")
@@ -2949,8 +2949,8 @@ class BootstrapDispatchTests(unittest.TestCase):
                     self.assertEqual(parent.returncode, 143, parent_output())
                     self.assertIn("received TERM", parent_output())
                     self.assertIn(str(lock), parent_output())
-                    self.assertIn("cache-writing child processes have stopped", parent_output())
-                    self.assertTrue(lock.is_dir(), "TERM must preserve the acquired lock")
+                    self.assertIn("waiting for cache-writing child processes", parent_output())
+                    self.assertFalse(lock.exists(), "TERM must release the lock after the writer exits")
                     self.assertEqual(attempts.read_text().splitlines()[0], "success")
                     self.assertTrue(all(value == "failed" for value in attempts.read_text().splitlines()[1:]))
                 finally:
@@ -2965,6 +2965,45 @@ class BootstrapDispatchTests(unittest.TestCase):
                         except subprocess.TimeoutExpired:
                             pass
                     output_file.close()
+
+    def test_bootstrap_supports_one_hundred_concurrent_callers(self) -> None:
+        bootstrap = REPO / "assets/project-bootstrap/files/.infra/bootstrap.sh"
+        with tempfile.TemporaryDirectory(prefix="bootstrap-100-callers-") as temp:
+            root = Path(temp)
+            env, _, lock = self.make_bootstrap_fixture(root, bootstrap)
+            env["RS_INFRA_BOOTSTRAP_LOCK_TIMEOUT_SECONDS"] = "60"
+            cargo = Path(env["PATH"].split(os.pathsep, 1)[0]) / "cargo"
+            cargo.write_text(
+                cargo.read_text(encoding="utf-8").replace(
+                    'if [[ "${1:-}" == build ]]; then\n',
+                    'if [[ "${1:-}" == build ]]; then\n'
+                    '  sleep 1\n',
+                ),
+                encoding="utf-8",
+            )
+            processes = [
+                subprocess.Popen(
+                    ["bash", str(bootstrap), ".infra/bin/infra-tool.sh"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for _ in range(100)
+            ]
+            results: list[tuple[int, str]] = []
+            for process in processes:
+                _, stderr = process.communicate(timeout=90)
+                results.append((process.returncode, stderr))
+
+            failures = [(code, stderr) for code, stderr in results if code != 0]
+            self.assertEqual(failures, [])
+            cargo_calls = (root / "cache" / "cargo.log").read_text().splitlines()
+            self.assertEqual(len(cargo_calls), 2, cargo_calls)
+            self.assertTrue(cargo_calls[0].startswith("fetch "))
+            self.assertTrue(cargo_calls[1].startswith("build "))
+            self.assertEqual(len((root / "cache" / "downstream-env.log").read_text().splitlines()), 100)
+            self.assertFalse(lock.exists())
 
 
 class CargoPathBranchDispatchTests(unittest.TestCase):
